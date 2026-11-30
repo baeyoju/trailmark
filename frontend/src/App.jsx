@@ -1,79 +1,236 @@
-import { useCallback, useEffect, useState } from 'react'
-import { Activity, Clock3, Globe2, Search, ShieldCheck, Trash2, ExternalLink, RotateCw } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Activity, Clock3, Globe2, Search, ShieldCheck, Trash2, ExternalLink, RotateCw, Users, Laptop, BarChart3, KeyRound, Plus, Copy, LockKeyhole } from 'lucide-react'
 
 const API = 'http://127.0.0.1:5000/api'
-const KEY = 'change-this-local-key'
-const headers = { 'X-Tracker-Key': KEY }
 
 function hostname(url) {
   try { return new URL(url).hostname.replace(/^www\./, '') } catch { return url }
 }
 function timeLabel(value) {
-  const date = new Date(value)
-  return date.toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' })
+  if (!value) return '—'
+  return new Date(value).toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+}
+function dateParam(value, end = false) {
+  if (!value) return ''
+  const date = new Date(`${value}T00:00:00`)
+  if (end) date.setDate(date.getDate() + 1)
+  return date.toISOString()
 }
 
 export default function App() {
+  const [adminKey, setAdminKey] = useState(() => localStorage.getItem('trailmark.adminKey') || '')
+  const [keyDraft, setKeyDraft] = useState('')
+  const [view, setView] = useState('history')
   const [visits, setVisits] = useState([])
   const [summary, setSummary] = useState({ total_visits: 0, unique_sites: 0, top_sites: [] })
-  const [query, setQuery] = useState('')
-  const [status, setStatus] = useState('loading')
+  const [domains, setDomains] = useState([])
+  const [searches, setSearches] = useState({ engines: [], queries: [] })
+  const [devices, setDevices] = useState([])
+  const [employees, setEmployees] = useState([])
+  const [filters, setFilters] = useState({ q: '', from: '', to: '', domain: '', employee_id: '', device_id: '', activity_type: '' })
+  const [status, setStatus] = useState('disconnected')
+  const [error, setError] = useState('')
   const [confirmClear, setConfirmClear] = useState(false)
+  const [newDevice, setNewDevice] = useState({ device_name: '', employee_id: '', browser: 'Google Chrome', windows_username: '' })
+  const [newEmployee, setNewEmployee] = useState({ employee_code: '', display_name: '' })
+  const [issuedToken, setIssuedToken] = useState('')
+  const [copied, setCopied] = useState(false)
 
-  const load = useCallback(async () => {
+  const query = useMemo(() => {
+    const params = new URLSearchParams()
+    if (filters.q.trim()) params.set('q', filters.q.trim())
+    if (filters.from) params.set('from', dateParam(filters.from))
+    if (filters.to) params.set('to', dateParam(filters.to, true))
+    for (const key of ['domain', 'employee_id', 'device_id', 'activity_type']) if (filters[key]) params.set(key, filters[key])
+    return params.toString()
+  }, [filters])
+
+  const api = useCallback(async (path, options = {}, key = adminKey) => {
+    const headers = { 'X-Admin-Key': key, ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers }
+    const response = await fetch(`${API}${path}`, { ...options, headers: { ...headers, ...(options.headers || {}) } })
+    const body = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`)
+    return body
+  }, [adminKey])
+
+  const load = useCallback(async (key = adminKey) => {
+    if (!key) return
     setStatus('loading')
+    setError('')
     try {
-      const [visitResponse, summaryResponse] = await Promise.all([
-        fetch(`${API}/visits?limit=300&q=${encodeURIComponent(query)}`, { headers }),
-        fetch(`${API}/summary`, { headers })
+      const suffix = query ? `?${query}` : ''
+      const [visitRows, summaryData, domainRows, searchData, deviceRows, employeeRows] = await Promise.all([
+        api(`/visits?limit=300${suffix ? `&${query}` : ''}`, {}, key),
+        api('/summary', {}, key),
+        api(`/analytics/domains?limit=100${suffix ? `&${query}` : ''}`, {}, key),
+        api(`/analytics/searches${suffix}`, {}, key),
+        api('/devices', {}, key),
+        api('/employees', {}, key)
       ])
-      if (!visitResponse.ok || !summaryResponse.ok) throw new Error('Could not load tracker data')
-      setVisits(await visitResponse.json())
-      setSummary(await summaryResponse.json())
+      setVisits(visitRows)
+      setSummary(summaryData)
+      setDomains(domainRows)
+      setSearches(searchData)
+      setDevices(deviceRows)
+      setEmployees(employeeRows)
       setStatus('ready')
-    } catch { setStatus('offline') }
-  }, [query])
+    } catch (err) {
+      setStatus('offline')
+      setError(err.message)
+      if (err.message.toLowerCase().includes('admin key') || err.message.toLowerCase().includes('unauthorized')) {
+        localStorage.removeItem('trailmark.adminKey')
+        setAdminKey('')
+      }
+    }
+  }, [adminKey, api, query])
 
-  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    if (!adminKey) return
+    const timer = setTimeout(() => load(), 250)
+    return () => clearTimeout(timer)
+  }, [adminKey, load])
+
+  useEffect(() => {
+    if (!adminKey) return
+    let timer
+    const refresh = async () => {
+      if (document.visibilityState === 'visible') await load()
+      timer = setTimeout(refresh, 15000)
+    }
+    timer = setTimeout(refresh, 15000)
+    return () => clearTimeout(timer)
+  }, [adminKey, load])
+
+  async function connectAdmin(event) {
+    event.preventDefault()
+    const key = keyDraft.trim()
+    if (!key) return
+    localStorage.setItem('trailmark.adminKey', key)
+    setAdminKey(key)
+    await load(key)
+  }
 
   async function clearHistory() {
     try {
-      await fetch(`${API}/visits`, { method: 'DELETE', headers })
+      await api('/visits', { method: 'DELETE' })
       setConfirmClear(false)
       await load()
-    } catch { setStatus('offline') }
+    } catch (err) { setError(err.message) }
   }
+
+  async function createDevice(event) {
+    event.preventDefault()
+    try {
+      const result = await api('/devices', { method: 'POST', body: JSON.stringify(newDevice) })
+      setIssuedToken(result.device_token)
+      setNewDevice({ device_name: '', employee_id: '', browser: 'Google Chrome', windows_username: '' })
+      await load()
+    } catch (err) { setError(err.message) }
+  }
+
+  async function createEmployee(event) {
+    event.preventDefault()
+    try {
+      await api('/employees', { method: 'POST', body: JSON.stringify(newEmployee) })
+      setNewEmployee({ employee_code: '', display_name: '' })
+      await load()
+    } catch (err) { setError(err.message) }
+  }
+
+  async function updateEmployee(employeeId, patch) {
+    try {
+      await api(`/employees/${employeeId}`, { method: 'PATCH', body: JSON.stringify(patch) })
+      await load()
+    } catch (err) { setError(err.message) }
+  }
+
+  async function updateDevice(deviceId, patch) {
+    try {
+      await api(`/devices/${deviceId}`, { method: 'PATCH', body: JSON.stringify(patch) })
+      await load()
+    } catch (err) { setError(err.message) }
+  }
+
+  async function rotateDevice(deviceId) {
+    try {
+      const result = await api(`/devices/${deviceId}/rotate-token`, { method: 'POST' })
+      setIssuedToken(result.device_token)
+      await load()
+    } catch (err) { setError(err.message) }
+  }
+
+  async function copyToken() {
+    await navigator.clipboard.writeText(issuedToken)
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
+  }
+
+  const nav = [
+    ['history', Clock3, 'Browsing activity'], ['domains', Globe2, 'Domain analytics'],
+    ['searches', Search, 'Search activity'], ['employees', Users, 'Employees'], ['devices', Laptop, 'Devices']
+  ]
+
+  if (!adminKey || status === 'offline' && error.toLowerCase().includes('unauthorized')) return <div className="auth-screen"><form className="auth-card" onSubmit={connectAdmin}><div className="brand-mark"><Activity size={19} /></div><div className="eyebrow">TRAILMARK ADMIN</div><h1>Connect to your activity store</h1><p>Enter the server-side admin key configured in <code>backend/.env</code>. It is kept in this browser until you log out.</p><label className="form-field"><span>Admin API key</span><input type="password" value={keyDraft} onChange={event => setKeyDraft(event.target.value)} autoComplete="current-password" required /></label><button className="primary-button" type="submit"><LockKeyhole size={15} /> Connect</button>{error && <div className="form-error">{error}</div>}</form></div>
 
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><span className="brand-mark"><Activity size={19} /></span><span>Trail<span className="brand-light">mark</span></span></div>
-      <div className="side-label">YOUR SPACE</div>
-      <div className="nav-item active"><Clock3 size={17} /><span>Browsing history</span><span className="nav-count">{summary.total_visits}</span></div>
-      <div className="side-bottom"><div className="privacy-card"><ShieldCheck size={18} /><div><strong>Private by design</strong><p>Your history stays on this device.</p></div></div><div className="version">LOCAL TRACKER · V1.0</div></div>
+      <div className="side-label">ADMINISTRATION</div>
+      <nav>{nav.map(([id, Icon, label]) => <button key={id} className={`nav-item ${view === id ? 'active' : ''}`} onClick={() => setView(id)}><Icon size={17} /><span>{label}</span>{id === 'history' && <span className="nav-count">{summary.total_visits}</span>}</button>)}</nav>
+      <div className="side-bottom"><div className="privacy-card"><ShieldCheck size={18} /><div><strong>Server-side access</strong><p>Device tokens are separate from admin access.</p></div></div><div className="version">NEON POSTGRESQL · ADMIN</div></div>
     </aside>
 
     <main className="main-area">
-      <header className="topbar"><div className="breadcrumb">Your space <span>/</span> <strong>Browsing history</strong></div><div className="connection"><i className={status === 'ready' ? 'dot online' : 'dot'} />{status === 'ready' ? 'Local service connected' : status === 'offline' ? 'Backend unavailable' : 'Connecting'}</div></header>
+      <header className="topbar"><div className="breadcrumb">Admin <span>/</span> <strong>{nav.find(item => item[0] === view)?.[2]}</strong></div><div className="connection"><i className={status === 'ready' ? 'dot online' : 'dot'} />{status === 'ready' ? 'Neon connected' : status === 'loading' ? 'Loading' : 'Backend unavailable'}<span className="auto-refresh-label">Auto refresh: 15s</span><button className="quiet-button" onClick={() => load()} aria-label="Refresh"><RotateCw size={14} /></button><button className="quiet-button" onClick={() => { localStorage.removeItem('trailmark.adminKey'); setAdminKey(''); setKeyDraft(''); setStatus('disconnected'); setError('') }} title="Log out"><KeyRound size={14} /></button></div></header>
       <div className="content">
-        <section className="page-heading"><div><div className="eyebrow">PERSONAL ACTIVITY</div><h1>Browsing history</h1><p className="subtitle">A quiet record of the places you’ve been online.</p></div><button className="refresh-button" onClick={load} aria-label="Refresh history"><RotateCw size={16} /> Refresh</button></section>
+        {error && <div className="notice"><strong>Request issue</strong><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss">×</button></div>}
+        <section className="page-heading"><div><div className="eyebrow">EMPLOYEE DEVICE ACTIVITY</div><h1>{nav.find(item => item[0] === view)?.[2]}</h1><p className="subtitle">Review browser activity, search trends, and enrolled devices.</p></div><button className="refresh-button" onClick={() => load()}><RotateCw size={16} /> Refresh</button></section>
 
-        {status === 'offline' && <div className="notice"><strong>Can’t connect to the local service.</strong><span>Start Flask in the backend folder, then refresh this page.</span></div>}
+        {view !== 'devices' && view !== 'employees' && <section className="filter-panel"><label className="search-box"><Search size={16} /><input value={filters.q} onChange={e => setFilters({ ...filters, q: e.target.value })} placeholder="Search domain, title, URL or query" /></label><select value={filters.domain} onChange={e => setFilters({ ...filters, domain: e.target.value })}><option value="">All domains</option>{domains.map(d => <option key={d.domain} value={d.domain}>{d.domain}</option>)}</select><select value={filters.employee_id} onChange={e => setFilters({ ...filters, employee_id: e.target.value })}><option value="">All employees</option>{employees.map(e => <option key={e.employee_id} value={e.employee_id}>{e.display_name} ({e.employee_code})</option>)}</select><select value={filters.device_id} onChange={e => setFilters({ ...filters, device_id: e.target.value })}><option value="">All devices</option>{devices.map(d => <option key={d.device_id} value={d.device_id}>{d.device_name}</option>)}</select><input type="date" aria-label="From date" value={filters.from} onChange={e => setFilters({ ...filters, from: e.target.value })} /><input type="date" aria-label="To date" value={filters.to} onChange={e => setFilters({ ...filters, to: e.target.value })} />{view === 'history' && <select value={filters.activity_type} onChange={e => setFilters({ ...filters, activity_type: e.target.value })}><option value="">All activity</option><option value="page">Pages</option><option value="search">Searches</option></select>}</section>}
 
-        <section className="stats-grid">
-          <div className="stat-card"><div className="stat-top"><span>Total visits</span><span className="stat-icon violet"><Activity size={17} /></span></div><div className="stat-value">{summary.total_visits.toLocaleString()}</div><div className="stat-foot">Pages recorded on this device</div></div>
-          <div className="stat-card"><div className="stat-top"><span>Unique sites</span><span className="stat-icon blue"><Globe2 size={17} /></span></div><div className="stat-value">{summary.unique_sites.toLocaleString()}</div><div className="stat-foot">Different domains visited</div></div>
-          <div className="stat-card top-card"><div className="stat-top"><span>Most visited</span><span className="stat-icon green"><Clock3 size={17} /></span></div>{summary.top_sites[0] ? <><div className="stat-value domain-value">{summary.top_sites[0].domain}</div><div className="stat-foot">{summary.top_sites[0].visits} visits</div></> : <><div className="stat-value empty-stat">—</div><div className="stat-foot">Your top site will appear here</div></>}</div>
-        </section>
+        {view === 'history' && <>
+          <section className="stats-grid"><Stat icon={Activity} label="Total visits" value={summary.total_visits} foot="Recorded page and search activity" /><Stat icon={Globe2} label="Unique sites" value={summary.unique_sites} foot="Distinct visited domains" /><Stat icon={Users} label="Enrolled devices" value={devices.filter(d => !d.revoked_at).length} foot="Active collection tokens" /></section>
+          <section className="history-panel"><div className="panel-heading"><div><h2>Recent activity</h2><p>Complete URLs with paths, queries, and fragments when supplied by the browser</p></div><button className="clear-button" onClick={() => setConfirmClear(true)} disabled={!summary.total_visits}><Trash2 size={15} /> Clear all</button></div><div className="table-head activity-head"><span>PAGE / SEARCH</span><span>EMPLOYEE</span><span>DEVICE</span><span>ACTIVITY</span><span>LAST VISITED</span></div>{visits.length ? <div className="visit-list">{visits.map(v => <a className="visit-row activity-row" href={v.url} target="_blank" rel="noreferrer" key={v.id}><ActivityLogo visit={v} /><div className="visit-info"><div className="visit-title">{v.title || hostname(v.url)}</div><div className="visit-url" title={v.url}>{v.url}</div></div><div className="visit-device">{employees.find(e => e.employee_id === v.employee_id)?.display_name || (v.employee_id ? 'Historical employee' : 'Unassigned')}</div><div className="visit-device">{devices.find(d => d.device_id === v.device_id)?.device_name || v.device_hostname || 'Unknown'}</div><div><span className={`activity-pill ${v.activity_type}`}>{v.activity_type || 'page'}</span><div className="visit-time">{timeLabel(v.visited_at)}</div></div><ExternalLink className="external" size={14} /></a>)}</div> : <Empty message="No matching activity" detail="Adjust the filters or wait for a tracked browser to send a visit." />}</section>
+        </>}
 
-        <section className="history-panel">
-          <div className="panel-heading"><div><h2>Recent activity</h2><p>Your latest pages, across tracked browsers</p></div><div className="panel-actions"><label className="search-box"><Search size={16} /><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search history" /></label><button className="clear-button" onClick={() => setConfirmClear(true)} disabled={!summary.total_visits}><Trash2 size={15} /> Clear</button></div></div>
-          <div className="table-head"><span>PAGE</span><span>DEVICE</span><span>LAST VISITED · LOCAL TIME</span></div>
-          {visits.length ? <div className="visit-list">{visits.map(visit => <a className="visit-row" href={visit.url} target="_blank" rel="noreferrer" key={visit.id}><span className="favicon-placeholder"><Globe2 size={13} /></span><div className="visit-info"><div className="visit-title">{visit.title || hostname(visit.url)}</div><div className="visit-url">{visit.url}</div></div><div className="visit-device">{visit.device_hostname || 'Unknown device'}</div><div className="visit-time">{timeLabel(visit.visited_at)}</div><ExternalLink className="external" size={14} /></a>)}</div> : <div className="empty-state"><div className="empty-icon"><Globe2 size={22} /></div><strong>{status === 'loading' ? 'Loading your history…' : query ? 'No matching pages' : 'Your trail starts here'}</strong><p>{query ? 'Try a different search.' : 'Visit a page in a tracked browser and it will show up here.'}</p></div>}
-          {visits.length > 0 && <div className="list-footer">Showing {visits.length} recent {visits.length === 1 ? 'visit' : 'visits'}{summary.total_visits > visits.length ? ` of ${summary.total_visits.toLocaleString()}` : ''}</div>}
-        </section>
-        <div className="page-footer"><ShieldCheck size={14} /> Stored locally on your computer <span>·</span> No account required</div>
+        {view === 'domains' && <section className="history-panel"><div className="panel-heading"><div><h2>Most visited domains</h2><p>Visits counted by normalized hostname, with employee and device attribution for the selected period</p></div></div><div className="table-head report-head"><span>DOMAIN</span><span>VISITS</span><span>DEVICES</span><span>EMPLOYEES</span><span>LAST VISITED</span></div>{domains.length ? domains.map(row => <div className="report-row" key={row.domain}><strong>{row.domain}</strong><span>{row.visits.toLocaleString()}</span><span>{row.devices}</span><span>{row.employees}</span><span>{timeLabel(row.last_visited)}</span></div>) : <Empty message="No domain activity" detail="Try a wider date range or clear a filter." />}</section>}
+
+        {view === 'searches' && <div className="reports-grid"><section className="history-panel"><div className="panel-heading"><div><h2>Search engines</h2><p>Classified search visits by provider</p></div></div><div className="table-head two-head"><span>ENGINE</span><span>SEARCHES</span></div>{searches.engines.length ? searches.engines.map(row => <div className="report-row two-row" key={row.search_engine}><div className="report-identity"><ActivityLogo engine={row.search_engine} /><strong>{row.search_engine}</strong></div><span>{row.searches.toLocaleString()}</span></div>) : <Empty message="No classified searches" detail="Search visits will appear as devices report activity." />}</section><section className="history-panel"><div className="panel-heading"><div><h2>Top search queries</h2><p>Terms appear only when query-term capture is enabled in the extension.</p></div></div><div className="table-head two-head"><span>QUERY</span><span>SEARCHES</span></div>{searches.queries.length ? searches.queries.map((row, index) => <div className="report-row two-row query-row" key={`${row.search_query}-${index}`}><div className="report-identity"><ActivityLogo engine={row.search_engine} /><div><strong>{row.search_query}</strong><small>{row.search_engine} · {timeLabel(row.last_searched)}</small></div></div><span>{row.searches.toLocaleString()}</span></div>) : <Empty message="No query terms recorded" detail="Search activity may exist without captured query text." />}</section></div>}
+
+        {view === 'employees' && <><section className="history-panel device-create"><div className="panel-heading"><div><h2>Register employee</h2><p>Employees are administrative records only; they do not receive Trailmark accounts.</p></div></div><form className="device-form" onSubmit={createEmployee}><label className="form-field"><span>Employee code</span><input required maxLength="80" value={newEmployee.employee_code} onChange={e => setNewEmployee({ ...newEmployee, employee_code: e.target.value })} /></label><label className="form-field"><span>Display name</span><input required maxLength="160" value={newEmployee.display_name} onChange={e => setNewEmployee({ ...newEmployee, display_name: e.target.value })} /></label><button className="primary-button"><Plus size={15} /> Register employee</button></form></section><section className="history-panel device-list"><div className="panel-heading"><div><h2>Employee records</h2><p>Deactivate records to prevent new device assignments while preserving history.</p></div></div>{employees.map(e => <div className="device-row" key={e.employee_id}><div className="device-name"><Users size={17} /><div><strong>{e.display_name}</strong><small>{e.employee_code} · {e.device_count} devices · {e.is_active ? 'Active' : 'Inactive'}</small></div></div><button className={e.is_active ? 'revoke-button' : 'clear-button'} onClick={() => updateEmployee(e.employee_id, { is_active: !e.is_active })}>{e.is_active ? 'Deactivate' : 'Reactivate'}</button></div>)}</section></>}
+
+        {view === 'devices' && <><section className="history-panel device-create"><div className="panel-heading"><div><h2>Enroll a browser</h2><p>Enroll a managed Google Chrome or Microsoft Edge profile, then provision its token through IT policy.</p></div></div><form className="device-form" onSubmit={createDevice}><label className="form-field"><span>Device name</span><input required maxLength="120" value={newDevice.device_name} onChange={e => setNewDevice({ ...newDevice, device_name: e.target.value })} placeholder="e.g. Sales laptop" /></label><label className="form-field"><span>Employee</span><select value={newDevice.employee_id} onChange={e => setNewDevice({ ...newDevice, employee_id: e.target.value })}><option value="">No employee assigned</option>{employees.filter(e => e.is_active).map(e => <option key={e.employee_id} value={e.employee_id}>{e.display_name} ({e.employee_code})</option>)}</select></label><label className="form-field"><span>Windows account</span><input required maxLength="256" value={newDevice.windows_username} onChange={e => setNewDevice({ ...newDevice, windows_username: e.target.value })} placeholder="e.g. DOMAIN\\jdoe" /></label><label className="form-field"><span>Browser</span><select value={newDevice.browser} onChange={e => setNewDevice({ ...newDevice, browser: e.target.value })}><option value="Google Chrome">Google Chrome</option><option value="Microsoft Edge">Microsoft Edge</option></select></label><button className="primary-button"><Plus size={15} /> Enroll device</button></form>{issuedToken && <div className="issued-token"><div><strong>Copy this device token now</strong><p>Provision this unique token via your organization’s browser policy. The server will not show it again.</p><code>{issuedToken}</code></div><button className="refresh-button" onClick={copyToken}><Copy size={14} />{copied ? 'Copied' : 'Copy token'}</button><button className="quiet-button" onClick={() => setIssuedToken('')} aria-label="Hide token">×</button></div>}</section><section className="history-panel device-list"><div className="panel-heading"><div><h2>Enrolled devices</h2><p>Assign, revoke, or rotate individual collector credentials.</p></div></div>{devices.length ? devices.map(d => <DeviceRow key={d.device_id} device={d} employees={employees.filter(e => e.is_active)} onSave={updateDevice} onRotate={rotateDevice} />) : <Empty message="No devices enrolled" detail="No browsers are enrolled yet." />}</section></>}
+
+        <div className="page-footer"><ShieldCheck size={14} /> Server-side PostgreSQL access <span>·</span> Device tokens are independently revocable</div>
       </div>
     </main>
-    {confirmClear && <div className="modal-backdrop" onClick={() => setConfirmClear(false)}><div className="modal" onClick={e => e.stopPropagation()}><div className="modal-icon"><Trash2 size={19} /></div><h3>Clear all browsing history?</h3><p>This permanently removes all recorded pages from this device.</p><div className="modal-actions"><button onClick={() => setConfirmClear(false)}>Cancel</button><button className="danger" onClick={clearHistory}>Clear history</button></div></div></div>}
+    {confirmClear && <div className="modal-backdrop" onClick={() => setConfirmClear(false)}><div className="modal" onClick={e => e.stopPropagation()}><div className="modal-icon"><Trash2 size={19} /></div><h3>Clear all browsing activity?</h3><p>This permanently removes every recorded visit from the database.</p><div className="modal-actions"><button onClick={() => setConfirmClear(false)}>Cancel</button><button className="danger" onClick={clearHistory}>Clear all activity</button></div></div></div>}
   </div>
+}
+
+function Stat({ icon: Icon, label, value, foot }) {
+  return <div className="stat-card"><div className="stat-top"><span>{label}</span><span className="stat-icon violet"><Icon size={17} /></span></div><div className="stat-value">{Number(value || 0).toLocaleString()}</div><div className="stat-foot">{foot}</div></div>
+}
+
+function Empty({ message, detail }) {
+  return <div className="empty-state"><div className="empty-icon"><BarChart3 size={22} /></div><strong>{message}</strong><p>{detail}</p></div>
+}
+
+const searchEngineNames = { google: 'Google', bing: 'Bing', duckduckgo: 'DuckDuckGo', yahoo: 'Yahoo', brave: 'Brave Search', ecosia: 'Ecosia', yandex: 'Yandex' }
+const searchEngineMarks = { google: 'G', bing: 'B', duckduckgo: 'D', yahoo: 'Y!', brave: 'Br', ecosia: 'E', yandex: 'Я' }
+
+function ActivityLogo({ visit, engine }) {
+  const key = (engine || (visit?.activity_type === 'search' ? visit.search_engine : '') || '').toLowerCase()
+  const host = visit?.url ? hostname(visit.url) : ''
+  const accessibleName = searchEngineNames[key] || (host ? `${host} website` : 'Website')
+  const mark = searchEngineMarks[key] || host.replace(/^www\./, '').charAt(0).toUpperCase() || '•'
+  return <span className={`activity-logo${key ? ' search-engine-logo' : ''}`} title={accessibleName} role="img" aria-label={accessibleName}>{mark}</span>
+}
+
+function DeviceRow({ device, employees, onSave, onRotate }) {
+  const [name, setName] = useState(device.device_name)
+  const [employeeId, setEmployeeId] = useState(device.employee_id || '')
+  const [windowsUsername, setWindowsUsername] = useState(device.windows_username || '')
+  const [revoking, setRevoking] = useState(false)
+  return <div className="device-row"><div className="device-name"><Laptop size={17} /><div><strong>{name}</strong><small>{device.employee_name || 'Unassigned'}{device.employee_code ? ` (${device.employee_code})` : ''} · {device.windows_username || 'Windows user not set'} · {device.browser} · {device.visit_count} visits · last seen {timeLabel(device.last_seen_at)}</small></div></div><label className="inline-field"><span>Device name</span><input value={name} onChange={e => setName(e.target.value)} onBlur={() => name !== device.device_name && onSave(device.device_id, { device_name: name })} /></label><label className="inline-field"><span>Employee</span><select value={employeeId} onChange={e => { setEmployeeId(e.target.value); onSave(device.device_id, { employee_id: e.target.value }) }}><option value="">Unassigned</option>{employees.map(e => <option key={e.employee_id} value={e.employee_id}>{e.display_name} ({e.employee_code})</option>)}</select></label><label className="inline-field"><span>Windows account</span><input value={windowsUsername} onChange={e => setWindowsUsername(e.target.value)} onBlur={() => windowsUsername !== (device.windows_username || '') && onSave(device.device_id, { windows_username: windowsUsername })} /></label><button className="refresh-button" onClick={() => onRotate(device.device_id)}>Rotate token</button><button className={device.revoked_at ? 'clear-button' : 'revoke-button'} disabled={revoking || Boolean(device.revoked_at)} onClick={async () => { setRevoking(true); await onSave(device.device_id, { revoked: true }) }}>{device.revoked_at ? 'Revoked' : 'Revoke token'}</button></div>
 }

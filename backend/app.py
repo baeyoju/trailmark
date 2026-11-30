@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import ipaddress
 import os
+import secrets
 import socket
+import threading
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+from uuid import UUID, uuid4
 
 import psycopg
 from dotenv import load_dotenv
@@ -14,35 +23,212 @@ from psycopg.rows import dict_row
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
-TRACKER_KEY = os.environ.get("TRACKER_KEY", "change-this-local-key")
+ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY", "")
+ADMIN_ALLOWED_ORIGINS = {
+    value.strip().rstrip("/")
+    for value in os.environ.get("ADMIN_ALLOWED_ORIGINS", "").split(",")
+    if value.strip()
+}
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024
+try:
+    VISIT_RETENTION_DAYS = max(0, int(os.environ.get("VISIT_RETENTION_DAYS", "0")))
+except ValueError:
+    VISIT_RETENTION_DAYS = 0
+COLLECTION_EXCLUDED_DOMAINS = tuple(
+    value.strip().lower().strip(".")
+    for value in os.environ.get("COLLECTION_EXCLUDED_DOMAINS", "").split(",")
+    if value.strip()
+)
 
 
 def connect() -> psycopg.Connection:
     if not DATABASE_URL:
-        raise RuntimeError("Set DATABASE_URL in backend/.env to your Supabase PostgreSQL connection string.")
+        raise RuntimeError("Set DATABASE_URL in backend/.env to your Neon PostgreSQL connection string.")
     return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+
+class WindowLimiter:
+    """Small process-local sliding window limiter for this local Flask service."""
+
+    def __init__(self) -> None:
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+        self._calls = 0
+
+    def allow(self, key: str, limit: int, window: int = 60) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window
+        with self._lock:
+            self._calls += 1
+            if self._calls % 256 == 0:
+                for old_key in list(self._hits):
+                    old_hits = self._hits[old_key]
+                    while old_hits and old_hits[0] <= cutoff:
+                        old_hits.popleft()
+                    if not old_hits:
+                        self._hits.pop(old_key, None)
+            hits = self._hits[key]
+            while hits and hits[0] <= cutoff:
+                hits.popleft()
+            if len(hits) >= limit:
+                return False, max(1, int(window - (now - hits[0])))
+            hits.append(now)
+            return True, 0
+
+
+limiter = WindowLimiter()
+
+
+def limited(limit: int, key_func=None):
+    def decorate(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            key = key_func() if key_func else (request.remote_addr or "unknown")
+            allowed, retry_after = limiter.allow(f"{view.__name__}:{key}", limit)
+            if not allowed:
+                response = jsonify(error="Rate limit exceeded. Try again shortly.")
+                response.status_code = 429
+                response.headers["Retry-After"] = str(retry_after)
+                return response
+            return view(*args, **kwargs)
+
+        return wrapped
+    return decorate
+
+
+def admin_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        supplied = request.headers.get("X-Admin-Key", "")
+        if not ADMIN_API_KEY or not hmac.compare_digest(supplied, ADMIN_API_KEY):
+            return jsonify(error="Unauthorized. Provide the configured admin key."), 401
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def admin_limit(view):
+    return limited(300)(admin_required(view))
+
+
+def json_object():
+    if not request.is_json:
+        return None
+    value = request.get_json(silent=True)
+    return value if isinstance(value, dict) else None
+
+
+def clean_text(value, label: str, max_length: int, *, required: bool = False):
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        return None, f"{label} must be text."
+    value = value.strip()
+    if required and not value:
+        return None, f"{label} is required."
+    if len(value) > max_length:
+        return None, f"{label} must be at most {max_length} characters."
+    return value or None, None
+
+
+def clean_windows_username(value):
+    username, error = clean_text(value, "windows_username", 256, required=True)
+    if error:
+        return None, error
+    if any(ord(char) < 32 for char in username):
+        return None, "windows_username cannot contain control characters."
+    return username.casefold(), None
+
+
+def valid_timestamp(value):
+    if value is None:
+        return datetime.now(timezone.utc)
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def normalize_hostname(hostname: str) -> str:
+    """Return a stable lowercase host without a terminal dot or port."""
+    host = hostname.rstrip(".")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        return ipaddress.ip_address(host).compressed.lower()
+    except ValueError:
+        return host.encode("idna").decode("ascii").lower()
+
+
+def host_is_excluded(hostname: str, excluded_domains) -> bool:
+    host = hostname.lower().rstrip(".")
+    return any(host == item or host.endswith("." + item) for item in excluded_domains if item)
+
+
+SEARCH_ENGINES = (
+    ("google", ("google.",), "/search", "q"),
+    ("bing", ("bing.com",), "/search", "q"),
+    ("duckduckgo", ("duckduckgo.com",), None, "q"),
+    ("yahoo", ("search.yahoo.com",), "/search", "p"),
+    ("brave", ("search.brave.com",), "/search", "q"),
+    ("ecosia", ("ecosia.org",), "/search", "q"),
+    ("yandex", ("yandex.",), None, "text"),
+)
+
+
+def classify_search(url: str, capture_terms: bool) -> tuple[str, str | None, str | None]:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    for engine, hosts, path, parameter in SEARCH_ENGINES:
+        if not any(host == suffix or host.endswith("." + suffix) or (suffix.endswith(".") and host.startswith(suffix)) for suffix in hosts):
+            continue
+        if path and not parsed.path.startswith(path):
+            continue
+        query = parse_qs(parsed.query).get(parameter, [""])[0].strip()
+        if query:
+            return "search", engine, (query[:500] if capture_terms else None)
+    return "page", None, None
+
+
+def device_from_request(db):
+    token = request.headers.get("X-Device-Token", "")
+    if len(token) < 32 or len(token) > 256:
+        return None
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return db.execute(
+        """SELECT device_id, employee_id, device_name, browser, windows_username
+           FROM public.devices WHERE token_hash = %s AND revoked_at IS NULL""",
+        (digest,),
+    ).fetchone()
 
 
 @app.before_request
 def authorize_and_cors_preflight():
-    origin = request.headers.get("Origin", "")
     if request.method == "OPTIONS":
         return ("", 204)
-    if request.path.startswith("/api/") and request.path not in ("/api/health",) and request.headers.get("X-Tracker-Key") != TRACKER_KEY:
-        return jsonify(error="Unauthorized. Set the matching TRACKER_KEY in the backend and extension."), 401
 
 
 @app.after_request
 def add_cors_headers(response):
     origin = request.headers.get("Origin", "")
-    if origin in ("http://localhost:5173", "http://127.0.0.1:5173") or origin.startswith(("chrome-extension://", "moz-extension://")):
+    if origin in ("http://localhost:5173", "http://127.0.0.1:5173") or origin.rstrip("/") in ADMIN_ALLOWED_ORIGINS or origin.startswith(("chrome-extension://", "moz-extension://")):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Vary"] = "Origin"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Tracker-Key"
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Admin-Key, X-Device-Token"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
+    response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify(error="Request body is too large."), 413
 
 
 @app.get("/api/health")
@@ -50,73 +236,395 @@ def health():
     return jsonify(status="ok")
 
 
-@app.post("/api/visits")
-def record_visit():
-    data = request.get_json(silent=True) or {}
-    url = data.get("url", "")
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return jsonify(error="Only http and https pages can be recorded."), 400
-    visited_at = data.get("visited_at")
-    if not isinstance(visited_at, str):
-        visited_at = datetime.now(timezone.utc).isoformat()
-
+@app.get("/api/employees")
+@admin_limit
+def list_employees():
     with connect() as db:
-        row = db.execute(
-            """INSERT INTO public.visits
-                (url, title, domain, device_hostname, browser, transition, visited_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s)
-               ON CONFLICT (url, visited_at) DO NOTHING
-               RETURNING *""",
-            (
-                url[:4096],
-                str(data.get("title", ""))[:500],
-                parsed.hostname.lower(),
-                socket.gethostname()[:255],
-                str(data.get("browser", "Chromium"))[:80],
-                str(data.get("transition", "navigate"))[:80],
-                visited_at[:50],
-            ),
-        ).fetchone()
-        if row is None:
+        rows = db.execute(
+            """SELECT e.employee_id, e.employee_code, e.display_name, e.is_active, e.created_at,
+                      COUNT(DISTINCT d.device_id) AS device_count
+               FROM public.employees e LEFT JOIN public.devices d USING (employee_id)
+               GROUP BY e.employee_id ORDER BY e.display_name"""
+        ).fetchall()
+    return jsonify(rows)
+
+
+@app.post("/api/employees")
+@admin_limit
+def create_employee():
+    data = json_object()
+    if data is None:
+        return jsonify(error="A JSON object is required."), 400
+    code, error = clean_text(data.get("employee_code"), "employee_code", 80, required=True)
+    if error:
+        return jsonify(error=error), 400
+    name, error = clean_text(data.get("display_name"), "display_name", 160, required=True)
+    if error:
+        return jsonify(error=error), 400
+    try:
+        with connect() as db:
             row = db.execute(
-                "SELECT * FROM public.visits WHERE url = %s AND visited_at = %s",
-                (url[:4096], visited_at[:50]),
+                "INSERT INTO public.employees (employee_id, employee_code, display_name) VALUES (%s, %s, %s) RETURNING employee_id, employee_code, display_name, is_active, created_at",
+                (uuid4(), code, name),
             ).fetchone()
+    except psycopg.errors.UniqueViolation:
+        return jsonify(error="An employee with this employee_code already exists."), 409
     return jsonify(row), 201
 
 
-@app.get("/api/visits")
-def list_visits():
-    limit = min(max(request.args.get("limit", 100, type=int), 1), 500)
-    query = request.args.get("q", "").strip()
+@app.patch("/api/employees/<employee_id>")
+@admin_limit
+def update_employee(employee_id):
+    try:
+        parsed_id = UUID(employee_id)
+    except (ValueError, TypeError):
+        return jsonify(error="employee_id must be a UUID."), 400
+    data = json_object()
+    if data is None or not data:
+        return jsonify(error="A JSON object with employee fields is required."), 400
+    updates = {}
+    for field, label, limit in (("employee_code", "employee_code", 80), ("display_name", "display_name", 160)):
+        if field in data:
+            updates[field], error = clean_text(data[field], label, limit, required=True)
+            if error:
+                return jsonify(error=error), 400
+    if "is_active" in data:
+        if not isinstance(data["is_active"], bool):
+            return jsonify(error="is_active must be true or false."), 400
+        updates["is_active"] = data["is_active"]
+    if not updates:
+        return jsonify(error="Provide employee_code, display_name, or is_active."), 400
+    updates["updated_at"] = datetime.now(timezone.utc)
+    assignments = ", ".join(f"{column} = %s" for column in updates)
+    try:
+        with connect() as db:
+            row = db.execute(
+                f"UPDATE public.employees SET {assignments} WHERE employee_id = %s RETURNING employee_id, employee_code, display_name, is_active, created_at, updated_at",
+                (*updates.values(), parsed_id),
+            ).fetchone()
+    except psycopg.errors.UniqueViolation:
+        return jsonify(error="An employee with this employee_code already exists."), 409
+    if row is None:
+        return jsonify(error="Employee not found."), 404
+    return jsonify(row)
+
+
+@app.post("/api/devices")
+@admin_limit
+def create_device():
+    data = json_object()
+    if data is None:
+        return jsonify(error="A JSON object is required."), 400
+    device_name, error = clean_text(data.get("device_name"), "device_name", 120, required=True)
+    if error:
+        return jsonify(error=error), 400
+    employee_id = None
+    if data.get("employee_id") not in (None, ""):
+        employee_id, error = clean_text(data.get("employee_id"), "employee_id", 36, required=True)
+        if error:
+            return jsonify(error=error), 400
+        try:
+            employee_id = UUID(employee_id)
+        except (ValueError, TypeError):
+            return jsonify(error="employee_id must be a UUID."), 400
+    browser, error = clean_text(data.get("browser", "Google Chrome"), "browser", 40, required=True)
+    if error:
+        return jsonify(error=error), 400
+    if browser not in ("Google Chrome", "Microsoft Edge"):
+        return jsonify(error="browser must be Google Chrome or Microsoft Edge."), 400
+    windows_username, error = clean_windows_username(data.get("windows_username"))
+    if error:
+        return jsonify(error=error), 400
+
+    token = secrets.token_urlsafe(40)
+    device_id = uuid4()
     with connect() as db:
-        if query:
-            rows = db.execute(
-                """SELECT * FROM public.visits
-                   WHERE domain ILIKE %s OR title ILIKE %s OR url ILIKE %s OR device_hostname ILIKE %s
-                   ORDER BY visited_at DESC LIMIT %s""",
-                (f"%{query}%", f"%{query}%", f"%{query}%", f"%{query}%", limit),
-            ).fetchall()
+        if employee_id is not None:
+            employee = db.execute("SELECT employee_id FROM public.employees WHERE employee_id = %s AND is_active", (employee_id,)).fetchone()
+            if employee is None:
+                return jsonify(error="Choose an existing active employee or leave the device unassigned."), 400
+        db.execute(
+            """INSERT INTO public.devices (device_id, token_hash, employee_id, device_name, browser, windows_username)
+               VALUES (%s, %s, %s, %s, %s, %s)""",
+            (device_id, hashlib.sha256(token.encode("utf-8")).hexdigest(), employee_id, device_name, browser, windows_username),
+        )
+    return jsonify(device={"device_id": str(device_id), "device_name": device_name, "employee_id": employee_id, "browser": browser, "windows_username": windows_username}, device_token=token), 201
+
+
+@app.get("/api/devices")
+@admin_limit
+def list_devices():
+    with connect() as db:
+        devices = db.execute(
+            """SELECT d.device_id, d.device_name, d.employee_id, d.windows_username, e.employee_code, e.display_name AS employee_name,
+                      d.browser, d.created_at, d.last_seen_at, d.revoked_at, COUNT(v.id) AS visit_count
+               FROM public.devices d LEFT JOIN public.employees e USING (employee_id)
+               LEFT JOIN public.visits v USING (device_id)
+               GROUP BY d.device_id, e.employee_code, e.display_name ORDER BY d.created_at DESC"""
+        ).fetchall()
+    return jsonify(devices)
+
+
+@app.patch("/api/devices/<device_id>")
+@admin_limit
+def update_device(device_id):
+    try:
+        parsed_id = UUID(device_id)
+    except (ValueError, TypeError):
+        return jsonify(error="device_id must be a UUID."), 400
+    data = json_object()
+    if data is None:
+        return jsonify(error="A JSON object is required."), 400
+    if not any(key in data for key in ("device_name", "employee_id", "windows_username", "revoked")):
+        return jsonify(error="Provide a device_name, employee_id, windows_username, or revoked value."), 400
+    updates = {}
+    if "device_name" in data:
+        updates["device_name"], error = clean_text(data["device_name"], "device_name", 120, required=True)
+        if error:
+            return jsonify(error=error), 400
+    if "employee_id" in data:
+        if data["employee_id"] in (None, ""):
+            updates["employee_id"] = None
         else:
-            rows = db.execute(
-                "SELECT * FROM public.visits ORDER BY visited_at DESC LIMIT %s", (limit,)
-            ).fetchall()
+            updates["employee_id"], error = clean_text(data["employee_id"], "employee_id", 36, required=True)
+            if error:
+                return jsonify(error=error), 400
+            try:
+                updates["employee_id"] = UUID(updates["employee_id"])
+            except (ValueError, TypeError):
+                return jsonify(error="employee_id must be a UUID."), 400
+    if "windows_username" in data:
+        updates["windows_username"], error = clean_windows_username(data["windows_username"])
+        if error:
+            return jsonify(error=error), 400
+    if "revoked" in data:
+        if not isinstance(data["revoked"], bool):
+            return jsonify(error="revoked must be true or false."), 400
+        if not data["revoked"]:
+            return jsonify(error="A revoked credential cannot be re-enabled. Rotate it to issue a replacement token."), 400
+        updates["revoked_at"] = datetime.now(timezone.utc)
+    assignments = ", ".join(f"{column} = %s" for column in updates)
+    with connect() as db:
+        if "employee_id" in updates and updates["employee_id"] is not None and db.execute("SELECT 1 FROM public.employees WHERE employee_id = %s AND is_active", (updates["employee_id"],)).fetchone() is None:
+            return jsonify(error="Choose an existing active employee."), 400
+        row = db.execute(
+            f"UPDATE public.devices SET {assignments} WHERE device_id = %s RETURNING device_id, device_name, employee_id, windows_username, browser, revoked_at",
+            (*updates.values(), parsed_id),
+        ).fetchone()
+    if row is None:
+        return jsonify(error="Device not found."), 404
+    return jsonify(row)
+
+
+@app.post("/api/devices/<device_id>/rotate-token")
+@admin_limit
+def rotate_device_token(device_id):
+    try:
+        parsed_id = UUID(device_id)
+    except (ValueError, TypeError):
+        return jsonify(error="device_id must be a UUID."), 400
+    token = secrets.token_urlsafe(40)
+    with connect() as db:
+        row = db.execute(
+            "UPDATE public.devices SET token_hash = %s, revoked_at = NULL WHERE device_id = %s RETURNING device_id",
+            (hashlib.sha256(token.encode("utf-8")).hexdigest(), parsed_id),
+        ).fetchone()
+    if row is None:
+        return jsonify(error="Device not found."), 404
+    return jsonify(device_id=str(row["device_id"]), device_token=token)
+
+
+@app.post("/api/visits")
+@limited(180)
+def record_visit():
+    data = json_object()
+    if data is None:
+        return jsonify(error="A JSON object is required."), 400
+    url = data.get("url")
+    if not isinstance(url, str) or not url or len(url) > 4096 or url != url.strip():
+        return jsonify(error="url must be a URL string of at most 4096 characters without surrounding whitespace."), 400
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            raise ValueError("invalid port")
+        normalized_host = normalize_hostname(hostname) if hostname else ""
+    except (ValueError, UnicodeError):
+        return jsonify(error="url must be a valid http or https URL."), 400
+    if parsed.scheme.lower() not in ("http", "https") or not normalized_host or parsed.username or parsed.password:
+        return jsonify(error="url must be an http or https URL without embedded credentials."), 400
+    client_domain = data.get("domain")
+    if client_domain is not None:
+        if not isinstance(client_domain, str):
+            return jsonify(error="domain must be a hostname string."), 400
+        try:
+            client_domain = normalize_hostname(client_domain)
+        except (ValueError, UnicodeError):
+            return jsonify(error="domain must be a valid hostname."), 400
+        if client_domain != normalized_host:
+            return jsonify(error="domain must match the hostname derived from url."), 400
+    title, error = clean_text(data.get("title", ""), "title", 500)
+    if error:
+        return jsonify(error=error), 400
+    transition, error = clean_text(data.get("transition", "navigate"), "transition", 80, required=True)
+    if error:
+        return jsonify(error=error), 400
+    visited_at = valid_timestamp(data.get("visited_at"))
+    if visited_at is None:
+        return jsonify(error="visited_at must be an ISO 8601 timestamp with a timezone."), 400
+    capture_terms = data.get("capture_search_terms", False)
+    if not isinstance(capture_terms, bool):
+        return jsonify(error="capture_search_terms must be true or false."), 400
+    activity_type, search_engine, search_query = classify_search(url, capture_terms)
+
+    with connect() as db:
+        device = device_from_request(db)
+        if device is None:
+            return jsonify(error="Unauthorized device. Enroll this extension and configure its device token."), 401
+        allowed, retry_after = limiter.allow(f"device:{device['device_id']}", 120)
+        if not allowed:
+            response = jsonify(error="Device rate limit exceeded. Try again shortly.")
+            response.status_code = 429
+            response.headers["Retry-After"] = str(retry_after)
+            return response
+        if host_is_excluded(normalized_host, COLLECTION_EXCLUDED_DOMAINS):
+            return jsonify(excluded=True), 202
+        if VISIT_RETENTION_DAYS > 0:
+            db.execute(
+                "DELETE FROM public.visits WHERE visited_at < now() - (%s * interval '1 day')",
+                (VISIT_RETENTION_DAYS,),
+            )
+        row = db.execute(
+            """INSERT INTO public.visits
+                (url, title, domain, domain_host, windows_username, device_hostname, browser, transition, visited_at,
+                 device_id, employee_id, activity_type, search_engine, search_query)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (url, visited_at) DO NOTHING RETURNING *""",
+            (url, title or "", f"{normalized_host}\\{device['windows_username']}" if device["windows_username"] else normalized_host,
+             normalized_host, device["windows_username"], socket.gethostname()[:255], device["browser"], transition,
+             visited_at, device["device_id"], device["employee_id"], activity_type, search_engine, search_query),
+        ).fetchone()
+        if row is None:
+            row = db.execute(
+                "SELECT * FROM public.visits WHERE url = %s AND visited_at = %s", (url, visited_at)
+            ).fetchone()
+        db.execute("UPDATE public.devices SET last_seen_at = now() WHERE device_id = %s", (device["device_id"],))
+    return jsonify(row), 201
+
+
+def visit_filters():
+    conditions = []
+    params = []
+    for query_key, column, max_len in (("q", "search_text", 200), ("domain", "domain_host", 253),
+                                        ("employee_id", "employee_id", 36), ("activity_type", "activity_type", 10)):
+        value = request.args.get(query_key, "").strip()
+        if len(value) > max_len:
+            return None, None, f"{query_key} is too long."
+        if value:
+            if column == "search_text":
+                conditions.append("(v.domain_host ILIKE %s OR COALESCE(v.windows_username, '') ILIKE %s OR v.title ILIKE %s OR v.url ILIKE %s OR COALESCE(v.search_query, '') ILIKE %s)")
+                params.extend([f"%{value}%"] * 5)
+            else:
+                if column == "employee_id":
+                    try:
+                        value = UUID(value)
+                    except ValueError:
+                        return None, None, "employee_id must be a UUID."
+                if column == "activity_type" and value not in ("page", "search"):
+                    return None, None, "activity_type must be page or search."
+                conditions.append(f"v.{column} = %s")
+                params.append(value)
+    device_id = request.args.get("device_id", "").strip()
+    if device_id:
+        try:
+            params.append(UUID(device_id))
+        except ValueError:
+            return None, None, "device_id must be a UUID."
+        conditions.append("v.device_id = %s")
+    for query_key, operator in (("from", ">="), ("to", "<")):
+        value = request.args.get(query_key)
+        if value:
+            timestamp = valid_timestamp(value)
+            if timestamp is None:
+                return None, None, f"{query_key} must be an ISO 8601 timestamp with a timezone."
+            conditions.append(f"v.visited_at {operator} %s")
+            params.append(timestamp)
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    return where, params, None
+
+
+@app.get("/api/visits")
+@admin_limit
+def list_visits():
+    where, params, error = visit_filters()
+    if error:
+        return jsonify(error=error), 400
+    limit = request.args.get("limit", default=100, type=int)
+    limit = min(max(limit or 100, 1), 500)
+    with connect() as db:
+        rows = db.execute(
+            f"SELECT v.* FROM public.visits v{where} ORDER BY v.visited_at DESC LIMIT %s", (*params, limit)
+        ).fetchall()
     return jsonify(rows)
 
 
 @app.get("/api/summary")
+@admin_limit
 def summary():
+    where, params, error = visit_filters()
+    if error:
+        return jsonify(error=error), 400
     with connect() as db:
-        total = db.execute("SELECT COUNT(*) AS count FROM public.visits").fetchone()["count"]
-        domains = db.execute("SELECT COUNT(DISTINCT domain) AS count FROM public.visits").fetchone()["count"]
+        total = db.execute(f"SELECT COUNT(*) AS count FROM public.visits v{where}", params).fetchone()["count"]
+        domains = db.execute(f"SELECT COUNT(DISTINCT v.domain_host) AS count FROM public.visits v{where}", params).fetchone()["count"]
         top = db.execute(
-            "SELECT domain, COUNT(*) AS visits FROM public.visits GROUP BY domain ORDER BY visits DESC LIMIT 8"
+            f"SELECT v.domain_host AS domain, COUNT(*) AS visits FROM public.visits v{where} GROUP BY v.domain_host ORDER BY visits DESC LIMIT 8",
+            params,
         ).fetchall()
     return jsonify(total_visits=total, unique_sites=domains, top_sites=top)
 
 
+@app.get("/api/analytics/domains")
+@admin_limit
+def domain_analytics():
+    where, params, error = visit_filters()
+    if error:
+        return jsonify(error=error), 400
+    limit = min(max(request.args.get("limit", 100, type=int) or 100, 1), 500)
+    with connect() as db:
+        rows = db.execute(
+            f"""SELECT v.domain_host AS domain, COUNT(*) AS visits, COUNT(DISTINCT v.device_id) AS devices,
+                       COUNT(DISTINCT v.employee_id) AS employees, MAX(v.visited_at) AS last_visited
+                FROM public.visits v{where} GROUP BY v.domain_host
+                ORDER BY visits DESC, v.domain_host LIMIT %s""",
+            (*params, limit),
+        ).fetchall()
+    return jsonify(rows)
+
+
+@app.get("/api/analytics/searches")
+@admin_limit
+def search_analytics():
+    where, params, error = visit_filters()
+    if error:
+        return jsonify(error=error), 400
+    search_where = (where + " AND " if where else " WHERE ") + "v.activity_type = 'search'"
+    with connect() as db:
+        engines = db.execute(
+            f"SELECT COALESCE(v.search_engine, 'unknown') AS search_engine, COUNT(*) AS searches FROM public.visits v{search_where} GROUP BY 1 ORDER BY searches DESC",
+            params,
+        ).fetchall()
+        queries = db.execute(
+            f"""SELECT v.search_query, v.search_engine, COUNT(*) AS searches, MAX(v.visited_at) AS last_searched
+                FROM public.visits v{search_where} AND v.search_query IS NOT NULL
+                GROUP BY v.search_query, v.search_engine ORDER BY searches DESC, last_searched DESC LIMIT 50""",
+            params,
+        ).fetchall()
+    return jsonify(engines=engines, queries=queries)
+
+
 @app.delete("/api/visits")
+@admin_limit
 def clear_visits():
     with connect() as db:
         db.execute("DELETE FROM public.visits")

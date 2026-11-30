@@ -218,3 +218,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+.neon
+node_modules/
+.env.local
+backend/.venv*/
+backend/.python-runtime/
+backend/.uv-cache/

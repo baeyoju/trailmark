@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "properties": {
+    "deviceToken": { "type": "string", "description": "Unique token assigned to this browser profile by Trailmark administrators." },
+    "apiUrl": { "type": "string", "description": "HTTPS URL of the organization Trailmark API." },
+    "collectionEnabled": { "type": "boolean", "default": true },
+    "captureSearchTerms": { "type": "boolean", "default": false },
+    "excludedDomains": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Hostnames excluded from collection; subdomains are excluded too."
+    }
+  }
+}

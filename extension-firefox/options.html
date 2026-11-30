@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Trailmark Collector Settings</title>
+    <style>
+      body{font:14px system-ui,sans-serif;color:#282a36;background:#f7f8fa;margin:0;padding:32px}.card{max-width:520px;margin:auto;background:white;border:1px solid #e5e7ed;border-radius:12px;padding:24px}h1{font-size:20px;margin:0 0 8px}p{color:#747887;line-height:1.55}.field{display:grid;gap:7px;margin:18px 0}.field span{font-size:12px;font-weight:600}.field input{height:38px;border:1px solid #dfe1e8;border-radius:7px;padding:0 10px;font:inherit}label.toggle{display:flex;align-items:center;gap:9px;font-size:13px;color:#555968;margin:18px 0}button{height:36px;border:0;border-radius:7px;background:#6559d5;color:#fff;padding:0 14px;font-weight:600;cursor:pointer}#status{font-size:12px;color:#43815f;min-height:18px;margin-top:12px}small{color:#9295a1}
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <h1>Trailmark collector</h1>
+      <p>Organization devices should receive a unique token and API address through IT-managed browser policy. Employees do not need dashboard access or setup. This page is an administrator testing fallback.</p>
+      <label class="field"><span>Device token</span><input id="token" type="password" autocomplete="off" spellcheck="false"></label>
+      <label class="toggle"><input id="enabled" type="checkbox"> Enable navigation collection</label>
+      <label class="toggle"><input id="capture-terms" type="checkbox"> Store search terms in reports <small>(off by default; URLs may still contain terms)</small></label>
+      <button id="save">Save settings</button>
+      <div id="status" role="status" aria-live="polite"></div>
+      <small>Only top-level page navigation and same-document history URL changes are sent. Passwords, form fields, and page contents are not collected.</small>
+    </main>
+    <script src="options.js"></script>
+  </body>
+</html>
