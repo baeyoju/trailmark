@@ -21,5 +21,8 @@ Promise.all([
 document.getElementById("save").addEventListener("click", async () => {
   const deviceToken = tokenField.value.trim();
   await extensionApi.storage.local.set({ deviceToken, collectionEnabled: enabledField.checked, captureSearchTerms: captureTermsField.checked });
-  status.textContent = deviceToken ? "Settings saved." : "Settings saved. Collection will remain paused until a token is added.";
+  await extensionApi.storage.local.remove(["enrollmentCode", "claimedEnrollmentCode"]);
+  status.textContent = deviceToken
+    ? "Settings saved."
+    : "Settings saved. Collection will remain paused until a device token is added.";
 });

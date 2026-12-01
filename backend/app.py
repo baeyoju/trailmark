@@ -309,6 +309,46 @@ def update_employee(employee_id):
     return jsonify(row)
 
 
+@app.delete("/api/employees/<employee_id>")
+@admin_limit
+def delete_employee(employee_id):
+    try:
+        parsed_id = UUID(employee_id)
+    except (ValueError, TypeError):
+        return jsonify(error="employee_id must be a UUID."), 400
+
+    try:
+        with connect() as db:
+            employee = db.execute(
+                "SELECT employee_id FROM public.employees WHERE employee_id = %s FOR UPDATE",
+                (parsed_id,),
+            ).fetchone()
+            if employee is None:
+                return jsonify(error="Employee not found."), 404
+            db.execute(
+                "SELECT device_id FROM public.devices WHERE employee_id = %s FOR UPDATE",
+                (parsed_id,),
+            ).fetchall()
+            deleted_visits = db.execute(
+                """DELETE FROM public.visits
+                   WHERE employee_id = %s
+                      OR device_id IN (SELECT device_id FROM public.devices WHERE employee_id = %s)""",
+                (parsed_id, parsed_id),
+            ).rowcount
+            deleted_devices = db.execute(
+                "DELETE FROM public.devices WHERE employee_id = %s",
+                (parsed_id,),
+            ).rowcount
+            db.execute("DELETE FROM public.employees WHERE employee_id = %s", (parsed_id,))
+    except psycopg.errors.ForeignKeyViolation:
+        return jsonify(error="Related records changed during deletion. Refresh and try again."), 409
+    return jsonify(
+        employee_id=str(parsed_id),
+        deleted_devices=deleted_devices,
+        deleted_visits=deleted_visits,
+    )
+
+
 @app.post("/api/devices")
 @admin_limit
 def create_device():
@@ -327,28 +367,39 @@ def create_device():
             employee_id = UUID(employee_id)
         except (ValueError, TypeError):
             return jsonify(error="employee_id must be a UUID."), 400
-    browser, error = clean_text(data.get("browser", "Google Chrome"), "browser", 40, required=True)
-    if error:
-        return jsonify(error=error), 400
-    if browser not in ("Google Chrome", "Microsoft Edge"):
-        return jsonify(error="browser must be Google Chrome or Microsoft Edge."), 400
     windows_username, error = clean_windows_username(data.get("windows_username"))
     if error:
         return jsonify(error=error), 400
 
-    token = secrets.token_urlsafe(40)
     device_id = uuid4()
+    token = secrets.token_urlsafe(40)
     with connect() as db:
         if employee_id is not None:
             employee = db.execute("SELECT employee_id FROM public.employees WHERE employee_id = %s AND is_active", (employee_id,)).fetchone()
             if employee is None:
                 return jsonify(error="Choose an existing active employee or leave the device unassigned."), 400
         db.execute(
-            """INSERT INTO public.devices (device_id, token_hash, employee_id, device_name, browser, windows_username)
-               VALUES (%s, %s, %s, %s, %s, %s)""",
-            (device_id, hashlib.sha256(token.encode("utf-8")).hexdigest(), employee_id, device_name, browser, windows_username),
+            """INSERT INTO public.devices
+                   (device_id, token_hash, employee_id, device_name, windows_username)
+               VALUES (%s, %s, %s, %s, %s)""",
+            (
+                device_id,
+                hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                employee_id,
+                device_name,
+                windows_username,
+            ),
         )
-    return jsonify(device={"device_id": str(device_id), "device_name": device_name, "employee_id": employee_id, "browser": browser, "windows_username": windows_username}, device_token=token), 201
+    return jsonify(
+        device={
+            "device_id": str(device_id),
+            "device_name": device_name,
+            "employee_id": employee_id,
+            "browser": None,
+            "windows_username": windows_username,
+        },
+        device_token=token,
+    ), 201
 
 
 @app.get("/api/devices")
@@ -416,6 +467,32 @@ def update_device(device_id):
     return jsonify(row)
 
 
+@app.delete("/api/devices/<device_id>")
+@admin_limit
+def delete_device(device_id):
+    try:
+        parsed_id = UUID(device_id)
+    except (ValueError, TypeError):
+        return jsonify(error="device_id must be a UUID."), 400
+
+    try:
+        with connect() as db:
+            device = db.execute(
+                "SELECT device_id FROM public.devices WHERE device_id = %s FOR UPDATE",
+                (parsed_id,),
+            ).fetchone()
+            if device is None:
+                return jsonify(error="Device not found."), 404
+            deleted_visits = db.execute(
+                "DELETE FROM public.visits WHERE device_id = %s",
+                (parsed_id,),
+            ).rowcount
+            db.execute("DELETE FROM public.devices WHERE device_id = %s", (parsed_id,))
+    except psycopg.errors.ForeignKeyViolation:
+        return jsonify(error="Related records changed during deletion. Refresh and try again."), 409
+    return jsonify(device_id=str(parsed_id), deleted_visits=deleted_visits)
+
+
 @app.post("/api/devices/<device_id>/rotate-token")
 @admin_limit
 def rotate_device_token(device_id):
@@ -426,7 +503,9 @@ def rotate_device_token(device_id):
     token = secrets.token_urlsafe(40)
     with connect() as db:
         row = db.execute(
-            "UPDATE public.devices SET token_hash = %s, revoked_at = NULL WHERE device_id = %s RETURNING device_id",
+            """UPDATE public.devices
+               SET token_hash = %s, revoked_at = NULL
+               WHERE device_id = %s RETURNING device_id""",
             (hashlib.sha256(token.encode("utf-8")).hexdigest(), parsed_id),
         ).fetchone()
     if row is None:
@@ -469,6 +548,11 @@ def record_visit():
     transition, error = clean_text(data.get("transition", "navigate"), "transition", 80, required=True)
     if error:
         return jsonify(error=error), 400
+    browser, error = clean_text(data.get("browser"), "browser", 40, required=True)
+    if error:
+        return jsonify(error=error), 400
+    if browser not in ("Google Chrome", "Microsoft Edge"):
+        return jsonify(error="browser must be Google Chrome or Microsoft Edge."), 400
     visited_at = valid_timestamp(data.get("visited_at"))
     if visited_at is None:
         return jsonify(error="visited_at must be an ISO 8601 timestamp with a timezone."), 400
@@ -501,14 +585,17 @@ def record_visit():
                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                ON CONFLICT (url, visited_at) DO NOTHING RETURNING *""",
             (url, title or "", f"{normalized_host}\\{device['windows_username']}" if device["windows_username"] else normalized_host,
-             normalized_host, device["windows_username"], socket.gethostname()[:255], device["browser"], transition,
+             normalized_host, device["windows_username"], socket.gethostname()[:255], browser, transition,
              visited_at, device["device_id"], device["employee_id"], activity_type, search_engine, search_query),
         ).fetchone()
         if row is None:
             row = db.execute(
                 "SELECT * FROM public.visits WHERE url = %s AND visited_at = %s", (url, visited_at)
             ).fetchone()
-        db.execute("UPDATE public.devices SET last_seen_at = now() WHERE device_id = %s", (device["device_id"],))
+        db.execute(
+            "UPDATE public.devices SET browser = %s, last_seen_at = now() WHERE device_id = %s",
+            (browser, device["device_id"]),
+        )
     return jsonify(row), 201
 
 
@@ -631,5 +718,54 @@ def clear_visits():
     return jsonify(deleted=True)
 
 
+
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    host = os.environ.get("TRAILMARK_HOST", "127.0.0.1").strip()
+
+    try:
+        port = int(os.environ.get("TRAILMARK_PORT", "5000"))
+    except ValueError as error:
+        raise RuntimeError("TRAILMARK_PORT must be an integer.") from error
+
+    if not 1 <= port <= 65535:
+        raise RuntimeError("TRAILMARK_PORT must be between 1 and 65535.")
+
+    tls_cert = os.environ.get("TRAILMARK_TLS_CERT", "").strip()
+    tls_key = os.environ.get("TRAILMARK_TLS_KEY", "").strip()
+
+    allow_lan_http = (
+        os.environ.get("TRAILMARK_ALLOW_LAN_HTTP", "").lower() == "true"
+    )
+
+    if bool(tls_cert) != bool(tls_key):
+        raise RuntimeError(
+            "Set both TRAILMARK_TLS_CERT and TRAILMARK_TLS_KEY to enable HTTPS."
+        )
+
+    ssl_context = (tls_cert, tls_key) if tls_cert else None
+
+    if ssl_context is None:
+        try:
+            is_loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback = host.lower() == "localhost"
+
+        if not is_loopback:
+            if not allow_lan_http:
+                raise RuntimeError(
+                    "A non-loopback TRAILMARK_HOST requires HTTPS. "
+                    "For controlled LAN testing only, set "
+                    "TRAILMARK_ALLOW_LAN_HTTP=true."
+                )
+
+            try:
+                is_private = ipaddress.ip_address(host).is_private
+            except ValueError:
+                is_private = False
+
+            if not is_private and host != "0.0.0.0":
+                raise RuntimeError(
+                    "LAN HTTP testing is only allowed on private IP addresses."
+                )
+
+    app.run(host=host, port=port, debug=False, ssl_context=ssl_context)

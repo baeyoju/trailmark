@@ -78,6 +78,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .report-identity small { display: block; margin-top: 4px; color: #666; font-size: 10px; }
 .visit-title, .report-row strong, .device-name strong { color: #000; }
 .visit-url, .visit-device, .visit-time, .report-row, .device-name small { color: #666; }
+.visit-device .visit-browser { display: block; margin-top: 3px; overflow: hidden; color: #888; font-size: 9px; text-overflow: ellipsis; white-space: normal; }
 .favicon-placeholder, .empty-icon { color: #000; background: rgba(245, 214, 39, .24); }
 .activity-pill { color: #000; background: rgba(245, 214, 39, .35); }
 .activity-pill.search { color: #000; background: rgba(245, 214, 39, .2); }

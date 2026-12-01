@@ -1,7 +1,7 @@
 {
   "type": "object",
   "properties": {
-    "deviceToken": { "type": "string", "description": "Unique token assigned to this browser profile by Trailmark administrators." },
+    "deviceToken": { "type": "string", "description": "Unique long-lived token assigned to this browser profile by Trailmark administrators." },
     "apiUrl": { "type": "string", "description": "HTTPS URL of the organization Trailmark API." },
     "collectionEnabled": { "type": "boolean", "default": true },
     "captureSearchTerms": { "type": "boolean", "default": false },
