@@ -18,7 +18,7 @@ The dashboard supports employee registration/deactivation/deletion, device regis
 
 Deleting an employee permanently deletes that employee, all devices currently assigned to them, and visits associated with that employee or those devices. Deleting a device permanently deletes its recorded visits. Both actions require dashboard confirmation and cannot be undone. Deactivating an employee preserves their history.
 
-For production, deploy Flask behind HTTPS on an organization-managed, reachable API hostname, and set `apiUrl` in the extension's managed policy. The local development default is `http://127.0.0.1:5000`. If `TRAILMARK_HOST` is unset, the backend binds to all interfaces for LAN testing and refuses to start without TLS when bound beyond loopback. The sample `backend/.env` keeps the bind local; set `TRAILMARK_HOST=0.0.0.0` explicitly for LAN use. Admin dashboard access also needs to be restricted to authorized administrators at the network and identity layers. The API's process-local rate limits are a basic guard and are not a substitute for shared rate limiting in a multi-worker or public deployment.
+For production, deploy Flask behind HTTPS on an organization-managed, reachable API hostname, and set `apiUrl` in the extension's managed policy. The local development default is `http://127.0.0.1:5000`. If `TRAILMARK_HOST` is unset, the backend binds only to `127.0.0.1`; set `TRAILMARK_HOST=0.0.0.0` explicitly for LAN use and configure HTTPS as described below. Admin dashboard access also needs to be restricted to authorized administrators at the network and identity layers. The API's process-local rate limits are a basic guard and are not a substitute for shared rate limiting in a multi-worker or public deployment.
 
 ## Browser extension and IT deployment
 
@@ -36,7 +36,7 @@ IT should install the browser extension through the organization's browser manag
 - `captureSearchTerms`: `false` by default; enable only under the disclosed policy.
 - `excludedDomains`: hostnames excluded before event submission, such as internal or sensitive sites.
 
-Chrome and Edge validate these settings against `extension/managed_schema.json`. A profile with missing/invalid device settings submits nothing. Managed settings take precedence over the local administrator-testing options. Employees do not need to open the options page. For development only, an administrator can load the unpacked extension and use its options page; do not ask employees to do this.
+Chrome and Edge validate these settings against `extension/managed_schema.json`. A profile with missing/invalid device settings submits nothing. Managed settings take precedence over the local administrator-testing options. Employees do not need to open the options page. For development only, an administrator can load the unpacked extension and use its options page to configure a test token and API URL; do not ask employees to do this.
 
 The extension has an HTTPS host permission because the IT-managed API hostname is deployment-specific. Its background worker sends event data only to the configured `apiUrl`; it does not inject scripts into visited pages or read page content. Scope the deployment and API hostname to the organization's controlled service.
 

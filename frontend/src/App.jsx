@@ -176,9 +176,13 @@ export default function App() {
   }
 
   async function copyToken(value = issuedToken) {
-    await navigator.clipboard.writeText(value)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1500)
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch (err) {
+      setError(`Could not copy device token: ${err.message}`)
+    }
   }
 
   const nav = [
@@ -224,7 +228,7 @@ export default function App() {
               <label className="form-field"><span>Windows account</span><input required maxLength="256" value={newDevice.windows_username} onChange={e => setNewDevice({ ...newDevice, windows_username: e.target.value })} placeholder="e.g. DOMAIN\\jdoe" /></label>
               <button className="primary-button"><Plus size={15} /> Enroll device</button>
             </form>
-            {issuedToken && <div className="issued-token"><div><strong>Copy this device token now</strong><p>Provision this unique token via your organization’s browser policy. The server will not show it again.</p><code>{issuedToken}</code></div><button className="refresh-button" onClick={copyToken}><Copy size={14} />{copied ? 'Copied' : 'Copy token'}</button><button className="quiet-button" onClick={() => setIssuedToken('')} aria-label="Hide token">×</button></div>}
+            {issuedToken && <div className="issued-token"><div><strong>Copy this device token now</strong><p>Provision this unique token via your organization’s browser policy. The server will not show it again.</p><code>{issuedToken}</code></div><button className="refresh-button" onClick={() => copyToken(issuedToken)}><Copy size={14} />{copied ? 'Copied' : 'Copy token'}</button><button className="quiet-button" onClick={() => setIssuedToken('')} aria-label="Hide token">×</button></div>}
           </section>
           <section className="history-panel device-list">
             <div className="panel-heading"><div><h2>Enrolled devices</h2><p>Deleting a device permanently removes its recorded visits.</p></div></div>

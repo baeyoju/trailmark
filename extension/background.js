@@ -1,5 +1,12 @@
 const DEFAULT_API = "http://127.0.0.1:5000";
 const extensionApi = globalThis.browser ?? globalThis.chrome;
+let lastCollectorWarning = "";
+
+function warnOnce(message) {
+  if (lastCollectorWarning === message) return;
+  lastCollectorWarning = message;
+  console.warn(message);
+}
 
 extensionApi.storage.local.remove(["enrollmentCode", "claimedEnrollmentCode"])
   .catch((error) => console.warn("Could not clear obsolete enrollment settings.", error));
@@ -45,12 +52,16 @@ async function recordNavigation(event) {
   if (event.frameId !== 0 || event.tabId < 0 || !/^https?:\/\//i.test(event.url)) return;
   const browser = detectedBrowser();
   if (!browser) {
-    console.warn("Trailmark collector could not identify a supported browser.");
+    warnOnce("Trailmark collector could not identify a supported browser.");
     return;
   }
   try {
     const { deviceToken, collectionEnabled, captureSearchTerms, apiUrl, excludedDomains } = await settings();
-    if (!collectionEnabled || !deviceToken) return;
+    if (!collectionEnabled) return;
+    if (!deviceToken) {
+      warnOnce("Trailmark collection is enabled, but no device token is configured for this browser profile.");
+      return;
+    }
     const pageUrl = new URL(event.url);
     const hostname = pageUrl.hostname.toLowerCase().replace(/\.$/, "");
     if (Array.isArray(excludedDomains) && excludedDomains.some((item) => {
@@ -58,7 +69,10 @@ async function recordNavigation(event) {
       return excluded && (hostname === excluded || hostname.endsWith(`.${excluded}`));
     })) return;
     const endpoint = apiEndpoint(apiUrl, "visits");
-    if (!isAllowedApiEndpoint(endpoint)) return;
+    if (!isAllowedApiEndpoint(endpoint)) {
+      warnOnce(`Trailmark requires HTTPS for a non-local API URL. Current API origin: ${endpoint.origin}`);
+      return;
+    }
     const tab = await extensionApi.tabs.get(event.tabId).catch(() => null);
     const response = await fetch(endpoint.toString(), {
       method: "POST",
@@ -73,9 +87,11 @@ async function recordNavigation(event) {
         capture_search_terms: captureSearchTerms
       })
     });
-    if (!response.ok && response.status !== 429) {
-      console.warn(`Trailmark collector request rejected (${response.status}). Check its device token and server.`);
+    if (!response.ok) {
+      warnOnce(`Trailmark collector request rejected (HTTP ${response.status}). Check the API URL, device token, and server logs.`);
+      return;
     }
+    lastCollectorWarning = "";
   } catch (error) {
     console.warn("Trailmark collector request failed.", error);
   }
