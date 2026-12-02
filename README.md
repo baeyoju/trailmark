@@ -10,15 +10,31 @@ Use the existing Neon project and `main` branch. Put the existing pooled connect
 
 ## Admin and device security
 
-Set `ADMIN_API_KEY` in `backend/.env` to a long random secret. Only the admin dashboard sends the key as `X-Admin-Key`; it is entered at runtime and held in the tab's memory, not built into frontend assets. Keep this server-side secret out of browser profiles. The admin key is not a device credential.
+Administrator access uses one shared administrator password and server-managed sessions; the former `ADMIN_API_KEY` is no longer used. Before first use, apply [`backend/migrations/20261202000000_admin_auth_sessions.sql`](backend/migrations/20261202000000_admin_auth_sessions.sql) to Neon using the unpooled connection URL. The first administrator sets a 12–256 character password using the server-side `ADMIN_BOOTSTRAP_TOKEN`; after setup, that token cannot be used to replace the password. Rotate or remove the bootstrap token after initial setup. Passwords are stored as hashes, and the browser receives only a short-lived HttpOnly session cookie. Password changes revoke every active session; logout revokes the current session. Device tokens remain separate and continue to authenticate only browser collection.
 
-For a separately hosted dashboard, set `ADMIN_ALLOWED_ORIGINS` to its exact HTTPS origin (the example value in `.env.example` is a placeholder). CORS is a browser control, not authentication; every admin API route still checks the admin key.
+### First-time administrator setup
+
+Trailmark has one shared administrator account; there are no admin usernames or individual admin accounts. Employee records are not login accounts.
+
+1. Generate a one-time bootstrap token locally. In PowerShell, run:
+
+   ```powershell
+   py -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+2. Set the generated value as `ADMIN_BOOTSTRAP_TOKEN` in `backend/.env` for local use. For Render, the included `render.yaml` generates this value; find it in the service's environment settings. Do not use `ADMIN_API_KEY`.
+3. Before first use, apply the admin-auth migration to Neon with the **unpooled** connection URL. Apply approved migrations manually in timestamp order; Flask and deployment do not run migrations automatically.
+4. Start the backend and Vite frontend locally, or deploy the Render service after configuring its pooled `DATABASE_URL`. Open `/admin`.
+5. On the first visit, enter the bootstrap token and choose an administrator password between 12 and 256 characters. This creates the shared admin credential and signs you in. For subsequent visits, sign in with that password.
+6. After setup succeeds, remove or rotate `ADMIN_BOOTSTRAP_TOKEN` from the server environment and restart/redeploy. Password changes are available in the dashboard and revoke all active sessions; log out when finished.
+
+For a separately hosted dashboard, set `ADMIN_ALLOWED_ORIGINS` to its exact HTTPS origin. Production same-origin deployment does not require this setting. Admin writes also validate the request `Origin`; CORS is not authentication.
 
 The dashboard supports employee registration/deactivation/deletion, device registration and employee assignment, token rotation/revocation/deletion, activity views, date/employee/device/activity filters, domain analytics, search reports, and clearing activity. Employee records are not login accounts. Device registration returns a cryptographically random long-lived device token once. Flask stores only its SHA-256 hash and associates it with exactly one device and employee. A device sends only its own token in `X-Device-Token`; revocation or rotation invalidates the previous token immediately. Do not reuse tokens across devices.
 
 Deleting an employee permanently deletes that employee, all devices currently assigned to them, and visits associated with that employee or those devices. Deleting a device permanently deletes its recorded visits. Both actions require dashboard confirmation and cannot be undone. Deactivating an employee preserves their history.
 
-For production, deploy Flask behind HTTPS on an organization-managed, reachable API hostname, and set `apiUrl` in the extension's managed policy. The local development default is `http://127.0.0.1:5000`. If `TRAILMARK_HOST` is unset, the backend binds only to `127.0.0.1`; set `TRAILMARK_HOST=0.0.0.0` explicitly for LAN use and configure HTTPS as described below. Admin dashboard access also needs to be restricted to authorized administrators at the network and identity layers. The API's process-local rate limits are a basic guard and are not a substitute for shared rate limiting in a multi-worker or public deployment.
+For production, deploy the single-origin service to Render using the included [`Dockerfile`](Dockerfile) and [`render.yaml`](render.yaml). Render terminates HTTPS; the service serves the public landing page at `/`, the existing admin dashboard at `/admin`, API routes under `/api/*`, and the extension ZIP under `/downloads/*`. Set `DATABASE_URL` in Render to the existing pooled Neon URL. The deployment template generates an `ADMIN_BOOTSTRAP_TOKEN`, available in the service's Render environment settings. Apply the auth migration manually with the unpooled Neon URL before first use, then copy the bootstrap token and visit `/admin` to set the password. Rotate or remove the token after setup; do not apply migrations automatically during deploy. For managed devices, set the extension policy's `apiUrl` to the Render HTTPS origin. The API's process-local rate limits are a basic guard and are not a substitute for shared rate limiting in a multi-worker or public deployment.
 
 ## Browser extension and IT deployment
 
@@ -52,7 +68,7 @@ py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 Copy-Item .env.example .env
-# Set DATABASE_URL, ADMIN_API_KEY, exclusions, and the organization's retention policy in .env.
+# Set DATABASE_URL, ADMIN_BOOTSTRAP_TOKEN, exclusions, and the organization's retention policy in .env.
 py app.py
 ```
 
@@ -64,7 +80,9 @@ npm install
 npm run dev
 ```
 
-Open the Vite URL and enter the configured admin key. The backend listens on `127.0.0.1:5000` for local development.
+The Vite frontend serves the public landing page at `http://127.0.0.1:5173/` and the existing admin dashboard at `http://127.0.0.1:5173/admin`. In development, Vite forwards `/api/*` requests to Flask at `127.0.0.1:5000`. On first visit to `/admin`, use the configured one-time bootstrap token to set the administrator password.
+
+The production Docker image builds the frontend and serves it from Flask/Gunicorn on the same origin as the API. Configure Render's `DATABASE_URL` with the pooled Neon connection string, then deploy. Render supplies HTTPS; keep `TRAILMARK_ENV=production`, `SESSION_COOKIE_SECURE=true`, and `TRAILMARK_TRUST_PROXY_HOPS=1` as set in `render.yaml`.
 
 ## Test collector access from other LAN computers
 
@@ -81,13 +99,14 @@ TRAILMARK_TLS_KEY=C:\path\to\lan-private-key.pem
 
 Allow inbound TCP port 5000 only on the trusted private LAN profile, and limit access to the intended subnet. Do not create a public/internet-facing firewall rule. From another LAN computer, verify `https://<lan-hostname>:5000/api/health` returns `{"status":"ok"}`. Use that same HTTPS origin as the extension policy's `apiUrl` (for example `https://trailmark-pc.example.org:5000`) and provision each browser profile with its own device token. Do not use `0.0.0.0` as the client URL; it is only the server bind address.
 
-The HTTPS certificate must cover the exact hostname or IP in `apiUrl`, and clients must trust its issuer. The dashboard is not served to LAN devices by this configuration. For production, put Flask behind a maintained HTTPS-capable web server rather than exposing Flask's built-in development server.
+The HTTPS certificate must cover the exact hostname or IP in `apiUrl`, and clients must trust its issuer. The dashboard is not served to LAN devices by this local testing configuration. For production, use the Render deployment described above; do not expose Flask's built-in development server.
 
-The local admin dashboard must also use the LAN API address so it can enroll devices and view their activity. Copy `frontend/.env.example` to `frontend/.env.local`, replace the example hostname with the certificate hostname, then run/restart Vite. Keep the dashboard on the administrator's computer; it will call the shared API over HTTPS. The admin computer must trust the same certificate authority.
+The local admin dashboard must also use the LAN API address so it can enroll devices and view their activity. Set `VITE_API_URL=https://<lan-hostname>:5000/api` in `frontend/.env.local`, then run/restart Vite. Keep the dashboard on the administrator's computer; it will call the shared API over HTTPS. The admin computer must trust the same certificate authority.
 
 ## API routes
 
 - `GET /api/health` — service health.
+- `GET /api/auth/session`, `POST /api/auth/setup`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/change-password` — administrator session management.
 - `POST /api/visits` — device-authenticated visit ingestion.
 - `GET /api/visits`, `GET /api/summary` — admin activity and summary.
 - `GET /api/analytics/domains`, `GET /api/analytics/searches` — admin reports.

@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: trailmark
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_BOOTSTRAP_TOKEN
+        generateValue: true
+      - key: TRAILMARK_ENV
+        value: production
+      - key: SESSION_COOKIE_SECURE
+        value: "true"
+      - key: TRAILMARK_TRUST_PROXY_HOPS
+        value: "1"
+      - key: ADMIN_SESSION_TTL_HOURS
+        value: "12"
+      - key: VISIT_RETENTION_DAYS
+        value: "0"

@@ -9,7 +9,7 @@ import socket
 import threading
 import time
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -17,21 +17,61 @@ from uuid import UUID, uuid4
 
 import psycopg
 from dotenv import load_dotenv
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request, send_from_directory
 from psycopg.rows import dict_row
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
-ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY", "")
+ADMIN_BOOTSTRAP_TOKEN = os.environ.get("ADMIN_BOOTSTRAP_TOKEN", "")
 ADMIN_ALLOWED_ORIGINS = {
     value.strip().rstrip("/")
     for value in os.environ.get("ADMIN_ALLOWED_ORIGINS", "").split(",")
     if value.strip()
 }
+LOCAL_ADMIN_ORIGINS = {"http://localhost:5173", "http://127.0.0.1:5173"}
+ADMIN_SESSION_COOKIE = "trailmark_admin_session"
+TRAILMARK_ENV = os.environ.get("TRAILMARK_ENV", "development").strip().lower()
+
+
+def environment_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise RuntimeError(f"{name} must be a boolean value.")
+
+
+SESSION_COOKIE_SECURE = environment_flag(
+    "SESSION_COOKIE_SECURE", TRAILMARK_ENV == "production"
+)
+
+try:
+    ADMIN_SESSION_TTL_HOURS = int(os.environ.get("ADMIN_SESSION_TTL_HOURS", "12"))
+    TRUSTED_PROXY_HOPS = int(os.environ.get("TRAILMARK_TRUST_PROXY_HOPS", "0"))
+except ValueError as error:
+    raise RuntimeError("Admin session and trusted proxy settings must be integers.") from error
+if not 1 <= ADMIN_SESSION_TTL_HOURS <= 24:
+    raise RuntimeError("ADMIN_SESSION_TTL_HOURS must be between 1 and 24.")
+if not 0 <= TRUSTED_PROXY_HOPS <= 5:
+    raise RuntimeError("TRAILMARK_TRUST_PROXY_HOPS must be between 0 and 5.")
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 32 * 1024
+if TRUSTED_PROXY_HOPS:
+    app.wsgi_app = ProxyFix(
+        app.wsgi_app,
+        x_for=TRUSTED_PROXY_HOPS,
+        x_proto=TRUSTED_PROXY_HOPS,
+        x_host=TRUSTED_PROXY_HOPS,
+    )
+FRONTEND_DIST = ROOT.parent / "frontend" / "dist"
 try:
     VISIT_RETENTION_DAYS = max(0, int(os.environ.get("VISIT_RETENTION_DAYS", "0")))
 except ValueError:
@@ -81,12 +121,12 @@ class WindowLimiter:
 limiter = WindowLimiter()
 
 
-def limited(limit: int, key_func=None):
+def limited(limit: int, key_func=None, window: int = 60):
     def decorate(view):
         @wraps(view)
         def wrapped(*args, **kwargs):
             key = key_func() if key_func else (request.remote_addr or "unknown")
-            allowed, retry_after = limiter.allow(f"{view.__name__}:{key}", limit)
+            allowed, retry_after = limiter.allow(f"{view.__name__}:{key}", limit, window)
             if not allowed:
                 response = jsonify(error="Rate limit exceeded. Try again shortly.")
                 response.status_code = 429
@@ -98,12 +138,73 @@ def limited(limit: int, key_func=None):
     return decorate
 
 
+def admin_origin_allowed(origin: str | None) -> bool:
+    if not origin:
+        return False
+    normalized = origin.rstrip("/")
+    return (
+        normalized == request.host_url.rstrip("/")
+        or normalized in ADMIN_ALLOWED_ORIGINS
+        or (TRAILMARK_ENV != "production" and normalized in LOCAL_ADMIN_ORIGINS)
+    )
+
+
+def session_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_admin_session(db) -> str:
+    token = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=ADMIN_SESSION_TTL_HOURS)
+    db.execute(
+        "INSERT INTO public.admin_sessions (session_hash, expires_at) VALUES (%s, %s)",
+        (session_hash(token), expires_at),
+    )
+    return token
+
+
+def set_admin_session_cookie(response, token: str):
+    response.set_cookie(
+        ADMIN_SESSION_COOKIE,
+        token,
+        max_age=ADMIN_SESSION_TTL_HOURS * 60 * 60,
+        secure=SESSION_COOKIE_SECURE,
+        httponly=True,
+        samesite="Lax",
+        path="/api",
+    )
+    return response
+
+
+def clear_admin_session_cookie(response):
+    response.delete_cookie(
+        ADMIN_SESSION_COOKIE,
+        secure=SESSION_COOKIE_SECURE,
+        httponly=True,
+        samesite="Lax",
+        path="/api",
+    )
+    return response
+
+
 def admin_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
-        supplied = request.headers.get("X-Admin-Key", "")
-        if not ADMIN_API_KEY or not hmac.compare_digest(supplied, ADMIN_API_KEY):
-            return jsonify(error="Unauthorized. Provide the configured admin key."), 401
+        if request.method in {"POST", "PATCH", "PUT", "DELETE"}:
+            if not admin_origin_allowed(request.headers.get("Origin")):
+                return jsonify(error="Request origin is not allowed."), 403
+        token = request.cookies.get(ADMIN_SESSION_COOKIE, "")
+        if not token or len(token) > 256:
+            return jsonify(error="Unauthorized. Sign in to continue."), 401
+        with connect() as db:
+            session = db.execute(
+                """SELECT session_hash FROM public.admin_sessions
+                   WHERE session_hash = %s AND revoked_at IS NULL AND expires_at > now()""",
+                (session_hash(token),),
+            ).fetchone()
+        if session is None:
+            return jsonify(error="Unauthorized. Sign in to continue."), 401
+        g.admin_session_hash = session["session_hash"]
         return view(*args, **kwargs)
     return wrapped
 
@@ -217,18 +318,177 @@ def authorize_and_cors_preflight():
 @app.after_request
 def add_cors_headers(response):
     origin = request.headers.get("Origin", "")
-    if origin in ("http://localhost:5173", "http://127.0.0.1:5173") or origin.rstrip("/") in ADMIN_ALLOWED_ORIGINS or origin.startswith(("chrome-extension://", "moz-extension://")):
+    is_admin_origin = admin_origin_allowed(origin)
+    if is_admin_origin or origin.startswith(("chrome-extension://", "moz-extension://")):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Vary"] = "Origin"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Admin-Key, X-Device-Token"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Device-Token"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
+        if is_admin_origin:
+            response.headers["Access-Control-Allow-Credentials"] = "true"
     response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if request.is_secure and TRAILMARK_ENV == "production":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
+
+
+@app.get("/")
+@app.get("/admin", strict_slashes=False)
+def frontend_entry():
+    return send_from_directory(FRONTEND_DIST, "index.html")
+
+
+@app.get("/assets/<path:filename>")
+def frontend_asset(filename):
+    return send_from_directory(FRONTEND_DIST / "assets", filename)
+
+
+@app.get("/downloads/<path:filename>")
+def frontend_download(filename):
+    return send_from_directory(FRONTEND_DIST / "downloads", filename, as_attachment=True)
 
 
 @app.errorhandler(413)
 def request_too_large(_error):
     return jsonify(error="Request body is too large."), 413
+
+
+def valid_admin_password(password) -> bool:
+    return isinstance(password, str) and 12 <= len(password) <= 256
+
+
+@app.get("/api/auth/session")
+def admin_session_status():
+    with connect() as db:
+        credential = db.execute(
+            "SELECT password_hash FROM public.admin_credentials WHERE id = 1"
+        ).fetchone()
+        if credential is None:
+            return jsonify(authenticated=False, setup_required=True)
+        token = request.cookies.get(ADMIN_SESSION_COOKIE, "")
+        if not token or len(token) > 256:
+            return jsonify(authenticated=False, setup_required=False)
+        session = db.execute(
+            """SELECT session_hash FROM public.admin_sessions
+               WHERE session_hash = %s AND revoked_at IS NULL AND expires_at > now()""",
+            (session_hash(token),),
+        ).fetchone()
+    if session is None:
+        response = jsonify(authenticated=False, setup_required=False)
+        return clear_admin_session_cookie(response)
+    return jsonify(authenticated=True, setup_required=False)
+
+
+@app.post("/api/auth/setup")
+@limited(5, window=900)
+def setup_admin():
+    if not admin_origin_allowed(request.headers.get("Origin")):
+        return jsonify(error="Request origin is not allowed."), 403
+    data = json_object()
+    if data is None:
+        return jsonify(error="A JSON object is required."), 400
+    bootstrap_token = data.get("bootstrap_token")
+    password = data.get("password")
+    if not isinstance(bootstrap_token, str) or len(bootstrap_token) > 512:
+        return jsonify(error="A valid setup token is required."), 401
+    if not ADMIN_BOOTSTRAP_TOKEN or not hmac.compare_digest(bootstrap_token, ADMIN_BOOTSTRAP_TOKEN):
+        return jsonify(error="Invalid setup token."), 401
+    if not valid_admin_password(password):
+        return jsonify(error="Password must be between 12 and 256 characters."), 400
+    password_hash = generate_password_hash(password)
+    with connect() as db:
+        credential = db.execute(
+            "SELECT id FROM public.admin_credentials WHERE id = 1"
+        ).fetchone()
+        if credential is not None:
+            return jsonify(error="Administrator setup is already complete."), 409
+        created = db.execute(
+            """INSERT INTO public.admin_credentials (id, password_hash)
+               VALUES (1, %s) ON CONFLICT (id) DO NOTHING RETURNING id""",
+            (password_hash,),
+        ).fetchone()
+        if created is None:
+            return jsonify(error="Administrator setup is already complete."), 409
+        token = create_admin_session(db)
+    response = jsonify(authenticated=True)
+    set_admin_session_cookie(response, token)
+    return response, 201
+
+
+@app.post("/api/auth/login")
+@limited(5, window=900)
+def login_admin():
+    if not admin_origin_allowed(request.headers.get("Origin")):
+        return jsonify(error="Request origin is not allowed."), 403
+    data = json_object()
+    if data is None:
+        return jsonify(error="A JSON object is required."), 400
+    password = data.get("password")
+    if not isinstance(password, str) or len(password) > 256:
+        return jsonify(error="Invalid administrator password."), 401
+    with connect() as db:
+        credential = db.execute(
+            "SELECT password_hash FROM public.admin_credentials WHERE id = 1"
+        ).fetchone()
+        if credential is None or not check_password_hash(credential["password_hash"], password):
+            return jsonify(error="Invalid administrator password."), 401
+        token = create_admin_session(db)
+    response = jsonify(authenticated=True)
+    set_admin_session_cookie(response, token)
+    return response
+
+
+@app.post("/api/auth/logout")
+@limited(30, window=300)
+def logout_admin():
+    if not admin_origin_allowed(request.headers.get("Origin")):
+        return jsonify(error="Request origin is not allowed."), 403
+    token = request.cookies.get(ADMIN_SESSION_COOKIE, "")
+    if token and len(token) <= 256:
+        with connect() as db:
+            db.execute(
+                """UPDATE public.admin_sessions SET revoked_at = now()
+                   WHERE session_hash = %s AND revoked_at IS NULL""",
+                (session_hash(token),),
+            )
+    return clear_admin_session_cookie(jsonify(logged_out=True))
+
+
+@app.post("/api/auth/change-password")
+@limited(10, window=300)
+@admin_required
+def change_admin_password():
+    data = json_object()
+    if data is None:
+        return jsonify(error="A JSON object is required."), 400
+    current_password = data.get("current_password")
+    new_password = data.get("new_password")
+    if not isinstance(current_password, str) or len(current_password) > 256:
+        return jsonify(error="Current password is incorrect."), 400
+    if not valid_admin_password(new_password):
+        return jsonify(error="New password must be between 12 and 256 characters."), 400
+    with connect() as db:
+        credential = db.execute(
+            "SELECT password_hash FROM public.admin_credentials WHERE id = 1"
+        ).fetchone()
+        if credential is None or not check_password_hash(credential["password_hash"], current_password):
+            return jsonify(error="Current password is incorrect."), 400
+        if current_password == new_password:
+            return jsonify(error="Choose a password different from the current password."), 400
+        db.execute(
+            """UPDATE public.admin_credentials
+               SET password_hash = %s, password_changed_at = now()
+               WHERE id = 1""",
+            (generate_password_hash(new_password),),
+        )
+        db.execute(
+            """UPDATE public.admin_sessions SET revoked_at = now()
+               WHERE revoked_at IS NULL"""
+        )
+    return clear_admin_session_cookie(jsonify(password_changed=True))
 
 
 @app.get("/api/health")

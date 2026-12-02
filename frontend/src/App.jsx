@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Activity, Clock3, Globe2, Search, ShieldCheck, Trash2, ExternalLink, RotateCw, Users, Laptop, BarChart3, KeyRound, Plus, Copy, LockKeyhole } from 'lucide-react'
+import { Activity, Clock3, Globe2, Search, ShieldCheck, Trash2, ExternalLink, RotateCw, Users, Laptop, BarChart3, KeyRound, Plus, Copy, LockKeyhole, LogOut } from 'lucide-react'
 
-const API = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:5000/api').replace(/\/+$/, '')
+const API = (import.meta.env.VITE_API_URL || '/api').replace(/\/+$/, '')
 
 function hostname(url) {
   try { return new URL(url).hostname.replace(/^www\./, '') } catch { return url }
@@ -18,8 +18,13 @@ function dateParam(value, end = false) {
 }
 
 export default function App() {
-  const [adminKey, setAdminKey] = useState(() => localStorage.getItem('trailmark.adminKey') || '')
-  const [keyDraft, setKeyDraft] = useState('')
+  const [authState, setAuthState] = useState('checking')
+  const [passwordDraft, setPasswordDraft] = useState('')
+  const [bootstrapDraft, setBootstrapDraft] = useState('')
+  const [showPasswordChange, setShowPasswordChange] = useState(false)
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmNewPassword, setConfirmNewPassword] = useState('')
   const [view, setView] = useState('history')
   const [visits, setVisits] = useState([])
   const [summary, setSummary] = useState({ total_visits: 0, unique_sites: 0, top_sites: [] })
@@ -38,6 +43,10 @@ export default function App() {
   const [issuedToken, setIssuedToken] = useState('')
   const [copied, setCopied] = useState(false)
 
+  useEffect(() => {
+    localStorage.removeItem('trailmark.adminKey')
+  }, [])
+
   const query = useMemo(() => {
     const params = new URLSearchParams()
     if (filters.q.trim()) params.set('q', filters.q.trim())
@@ -47,27 +56,30 @@ export default function App() {
     return params.toString()
   }, [filters])
 
-  const api = useCallback(async (path, options = {}, key = adminKey) => {
-    const headers = { 'X-Admin-Key': key, ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers }
-    const response = await fetch(`${API}${path}`, { ...options, headers: { ...headers, ...(options.headers || {}) } })
+  const api = useCallback(async (path, options = {}) => {
+    const headers = { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers }
+    const response = await fetch(`${API}${path}`, { ...options, credentials: 'include', headers })
     const body = await response.json().catch(() => ({}))
-    if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`)
+    if (!response.ok) {
+      const error = new Error(body.error || `Request failed (${response.status})`)
+      error.status = response.status
+      throw error
+    }
     return body
-  }, [adminKey])
+  }, [])
 
-  const load = useCallback(async (key = adminKey) => {
-    if (!key) return
+  const load = useCallback(async () => {
     setStatus('loading')
     setError('')
     try {
       const suffix = query ? `?${query}` : ''
       const [visitRows, summaryData, domainRows, searchData, deviceRows, employeeRows] = await Promise.all([
-        api(`/visits?limit=300${suffix ? `&${query}` : ''}`, {}, key),
-        api('/summary', {}, key),
-        api(`/analytics/domains?limit=100${suffix ? `&${query}` : ''}`, {}, key),
-        api(`/analytics/searches${suffix}`, {}, key),
-        api('/devices', {}, key),
-        api('/employees', {}, key)
+        api(`/visits?limit=300${suffix ? `&${query}` : ''}`),
+        api('/summary'),
+        api(`/analytics/domains?limit=100${suffix ? `&${query}` : ''}`),
+        api(`/analytics/searches${suffix}`),
+        api('/devices'),
+        api('/employees')
       ])
       setVisits(visitRows)
       setSummary(summaryData)
@@ -79,21 +91,38 @@ export default function App() {
     } catch (err) {
       setStatus('offline')
       setError(err.message)
-      if (err.message.toLowerCase().includes('admin key') || err.message.toLowerCase().includes('unauthorized')) {
-        localStorage.removeItem('trailmark.adminKey')
-        setAdminKey('')
+      if (err.status === 401) {
+        setStatus('disconnected')
+        setAuthState('login')
       }
     }
-  }, [adminKey, api, query])
+  }, [api, query])
 
   useEffect(() => {
-    if (!adminKey) return
+    let active = true
+    api('/auth/session')
+      .then(session => {
+        if (!active) return
+        setAuthState(session.setup_required ? 'setup' : session.authenticated ? 'authenticated' : 'login')
+        if (!session.authenticated) setStatus('disconnected')
+      })
+      .catch(err => {
+        if (!active) return
+        setAuthState('login')
+        setStatus('offline')
+        setError(err.message)
+      })
+    return () => { active = false }
+  }, [api])
+
+  useEffect(() => {
+    if (authState !== 'authenticated') return
     const timer = setTimeout(() => load(), 250)
     return () => clearTimeout(timer)
-  }, [adminKey, load])
+  }, [authState, load])
 
   useEffect(() => {
-    if (!adminKey) return
+    if (authState !== 'authenticated') return
     let timer
     const refresh = async () => {
       if (document.visibilityState === 'visible') await load()
@@ -101,15 +130,61 @@ export default function App() {
     }
     timer = setTimeout(refresh, 15000)
     return () => clearTimeout(timer)
-  }, [adminKey, load])
+  }, [authState, load])
 
   async function connectAdmin(event) {
     event.preventDefault()
-    const key = keyDraft.trim()
-    if (!key) return
-    localStorage.setItem('trailmark.adminKey', key)
-    setAdminKey(key)
-    await load(key)
+    const isSetup = authState === 'setup'
+    try {
+      await api(isSetup ? '/auth/setup' : '/auth/login', {
+        method: 'POST',
+        body: JSON.stringify(isSetup
+          ? { bootstrap_token: bootstrapDraft, password: passwordDraft }
+          : { password: passwordDraft })
+      })
+      setPasswordDraft('')
+      setBootstrapDraft('')
+      setError('')
+      setAuthState('authenticated')
+    } catch (err) { setError(err.message) }
+  }
+
+  async function logoutAdmin() {
+    try {
+      await api('/auth/logout', { method: 'POST' })
+      setAuthState('login')
+      setStatus('disconnected')
+      setError('')
+    } catch (err) { setError(err.message) }
+  }
+
+  async function changeAdminPassword(event) {
+    event.preventDefault()
+    if (newPassword !== confirmNewPassword) {
+      setError('The new passwords do not match.')
+      return
+    }
+    try {
+      await api('/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ current_password: currentPassword, new_password: newPassword })
+      })
+      setShowPasswordChange(false)
+      setAuthState('login')
+      setStatus('disconnected')
+      setCurrentPassword('')
+      setNewPassword('')
+      setConfirmNewPassword('')
+      setError('Password changed. Sign in again with your new password.')
+    } catch (err) { setError(err.message) }
+  }
+
+  function closePasswordChange() {
+    setShowPasswordChange(false)
+    setCurrentPassword('')
+    setNewPassword('')
+    setConfirmNewPassword('')
+    setError('')
   }
 
   async function clearHistory() {
@@ -190,7 +265,25 @@ export default function App() {
     ['searches', Search, 'Search activity'], ['employees', Users, 'Employees'], ['devices', Laptop, 'Devices']
   ]
 
-  if (!adminKey || status === 'offline' && error.toLowerCase().includes('unauthorized')) return <div className="auth-screen"><form className="auth-card" onSubmit={connectAdmin}><div className="brand-mark"><Activity size={19} /></div><div className="eyebrow">TRAILMARK ADMIN</div><h1>Connect to your activity store</h1><p>Enter the server-side admin key configured in <code>backend/.env</code>. It is kept in this browser until you log out.</p><label className="form-field"><span>Admin API key</span><input type="password" value={keyDraft} onChange={event => setKeyDraft(event.target.value)} autoComplete="current-password" required /></label><button className="primary-button" type="submit"><LockKeyhole size={15} /> Connect</button>{error && <div className="form-error">{error}</div>}</form></div>
+  if (authState === 'checking') {
+    return <div className="auth-screen"><section className="auth-card"><div className="eyebrow">TRAILMARK ADMIN</div><h1>Checking your session</h1><p>Please wait while Trailmark verifies your administrator session.</p></section></div>
+  }
+
+  if (authState !== 'authenticated') {
+    const isSetup = authState === 'setup'
+    return <div className="auth-screen"><form className="auth-card" onSubmit={connectAdmin}>
+      <div className="brand-mark"><Activity size={19} /></div>
+      <div className="eyebrow">TRAILMARK ADMIN</div>
+      <h1>{isSetup ? 'Set up administrator access' : 'Sign in to Trailmark'}</h1>
+      <p>{isSetup
+        ? 'Use the one-time setup token configured on the server, then choose an administrator password.'
+        : 'Enter the administrator password to access the activity dashboard.'}</p>
+      {isSetup && <label className="form-field"><span>One-time setup token</span><input type="password" value={bootstrapDraft} onChange={event => setBootstrapDraft(event.target.value)} autoComplete="off" required /></label>}
+      <label className="form-field"><span>{isSetup ? 'Administrator password' : 'Password'}</span><input type="password" value={passwordDraft} onChange={event => setPasswordDraft(event.target.value)} autoComplete={isSetup ? 'new-password' : 'current-password'} minLength={isSetup ? 12 : undefined} maxLength={256} required /></label>
+      <button className="primary-button" type="submit"><LockKeyhole size={15} /> {isSetup ? 'Set password' : 'Sign in'}</button>
+      {error && <div className="form-error">{error}</div>}
+    </form></div>
+  }
 
   return <div className="app-shell">
     <aside className="sidebar">
@@ -201,7 +294,7 @@ export default function App() {
     </aside>
 
     <main className="main-area">
-      <header className="topbar"><div className="breadcrumb">Admin <span>/</span> <strong>{nav.find(item => item[0] === view)?.[2]}</strong></div><div className="connection"><i className={status === 'ready' ? 'dot online' : 'dot'} />{status === 'ready' ? 'Neon connected' : status === 'loading' ? 'Loading' : 'Backend unavailable'}<span className="auto-refresh-label">Auto refresh: 15s</span><button className="quiet-button" onClick={() => load()} aria-label="Refresh"><RotateCw size={14} /></button><button className="quiet-button" onClick={() => { localStorage.removeItem('trailmark.adminKey'); setAdminKey(''); setKeyDraft(''); setStatus('disconnected'); setError('') }} title="Log out"><KeyRound size={14} /></button></div></header>
+      <header className="topbar"><div className="breadcrumb">Admin <span>/</span> <strong>{nav.find(item => item[0] === view)?.[2]}</strong></div><div className="connection"><i className={status === 'ready' ? 'dot online' : 'dot'} />{status === 'ready' ? 'Neon connected' : status === 'loading' ? 'Loading' : 'Backend unavailable'}<span className="auto-refresh-label">Auto refresh: 15s</span><button className="quiet-button" onClick={() => load()} aria-label="Refresh"><RotateCw size={14} /></button><button className="quiet-button" onClick={() => { setCurrentPassword(''); setNewPassword(''); setConfirmNewPassword(''); setError(''); setShowPasswordChange(true) }} title="Change password" aria-label="Change password"><KeyRound size={14} /></button><button className="quiet-button" onClick={logoutAdmin} title="Log out" aria-label="Log out"><LogOut size={14} /></button></div></header>
       <div className="content">
         {error && <div className="notice"><strong>Request issue</strong><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss">×</button></div>}
         <section className="page-heading"><div><div className="eyebrow">EMPLOYEE DEVICE ACTIVITY</div><h1>{nav.find(item => item[0] === view)?.[2]}</h1><p className="subtitle">Review browser activity, search trends, and enrolled devices.</p></div><button className="refresh-button" onClick={() => load()}><RotateCw size={16} /> Refresh</button></section>
@@ -239,6 +332,7 @@ export default function App() {
         <div className="page-footer"><ShieldCheck size={14} /> Server-side PostgreSQL access <span>·</span> Device tokens are independently revocable</div>
       </div>
     </main>
+    {showPasswordChange && <div className="modal-backdrop" onClick={closePasswordChange}><form className="modal password-change-modal" onClick={event => event.stopPropagation()} onSubmit={changeAdminPassword}><div className="modal-icon"><KeyRound size={19} /></div><h3>Change administrator password</h3><p>Changing your password signs out all active administrator sessions.</p><label className="form-field"><span>Current password</span><input type="password" value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} autoComplete="current-password" maxLength={256} required /></label><label className="form-field"><span>New password</span><input type="password" value={newPassword} onChange={event => setNewPassword(event.target.value)} autoComplete="new-password" minLength={12} maxLength={256} required /></label><label className="form-field"><span>Confirm new password</span><input type="password" value={confirmNewPassword} onChange={event => setConfirmNewPassword(event.target.value)} autoComplete="new-password" minLength={12} maxLength={256} required /></label>{error && <div className="form-error">{error}</div>}<div className="modal-actions"><button type="button" onClick={closePasswordChange}>Cancel</button><button type="submit" className="danger">Change password</button></div></form></div>}
     {confirmClear && <div className="modal-backdrop" onClick={() => setConfirmClear(false)}><div className="modal" onClick={e => e.stopPropagation()}><div className="modal-icon"><Trash2 size={19} /></div><h3>Clear all browsing activity?</h3><p>This permanently removes every recorded visit from the database.</p><div className="modal-actions"><button onClick={() => setConfirmClear(false)}>Cancel</button><button className="danger" onClick={clearHistory}>Clear all activity</button></div></div></div>}
     {deleteTarget && <div className="modal-backdrop" onClick={() => !deleting && setDeleteTarget(null)}><div className="modal" onClick={e => e.stopPropagation()}><div className="modal-icon"><Trash2 size={19} /></div><h3>Delete {deleteTarget.type}?</h3><p>{deleteTarget.type === 'employee' ? `Removing ${deleteTarget.name} permanently deletes the employee, all assigned devices, and their related visits.` : `Removing ${deleteTarget.name} permanently deletes the device and all visits recorded from it.`} This cannot be undone.</p><div className="modal-actions"><button disabled={deleting} onClick={() => setDeleteTarget(null)}>Cancel</button><button className="danger" disabled={deleting} onClick={deleteRecord}>{deleting ? 'Deleting...' : `Delete ${deleteTarget.type}`}</button></div></div></div>}
   </div>

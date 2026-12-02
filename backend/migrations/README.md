@@ -10,5 +10,6 @@ Apply approved SQL files in timestamp order. The migration SQL is not auto-run b
 | `20261130000300_optional_device_employee_assignment.sql` | `20261130000100` | Prepared; not applied |
 | `20261130000400_edge_chrome_browser_values.sql` | `20261130000100` | Prepared; not applied |
 | `20261130000500_collector_reported_browser.sql` | `20261130000400` | Prepared; not applied |
+| `20261202000000_admin_auth_sessions.sql` | None | Prepared; not applied |
 
-There is no automated migration runner or database-side migration ledger in the repository. The statuses above were verified from the live Neon `main` catalog on 2026-11-30; no migrations were run during verification. Preserve this ordered ledger alongside any operational change record for Neon `main`.
+There is no automated migration runner or database-side migration ledger in the repository. The existing migration statuses above were verified from the live Neon `main` catalog on 2026-11-30; the admin-auth migration is prepared but has not been applied. No migrations were run during this work. Preserve this ordered ledger alongside any operational change record for Neon `main`.
