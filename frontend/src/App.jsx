@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Activity, Clock3, Globe2, Search, ShieldCheck, Trash2, ExternalLink, RotateCw, Users, Laptop, BarChart3, KeyRound, Plus, Copy, LockKeyhole, LogOut } from 'lucide-react'
+import { Activity, Clock3, Globe2, Search, ShieldCheck, Trash2, ExternalLink, RotateCw, Users, Laptop, BarChart3, KeyRound, Plus, Copy, LockKeyhole, LogOut, Sun, Moon } from 'lucide-react'
 
 const API = (import.meta.env.VITE_API_URL || '/api').replace(/\/+$/, '')
 
@@ -19,6 +19,7 @@ function dateParam(value, end = false) {
 
 export default function App() {
   const [authState, setAuthState] = useState('checking')
+  const [lightMode, setLightMode] = useState(() => localStorage.getItem('trailmark.adminTheme') === 'light')
   const [passwordDraft, setPasswordDraft] = useState('')
   const [bootstrapDraft, setBootstrapDraft] = useState('')
   const [showPasswordChange, setShowPasswordChange] = useState(false)
@@ -46,6 +47,10 @@ export default function App() {
   useEffect(() => {
     localStorage.removeItem('trailmark.adminKey')
   }, [])
+
+  useEffect(() => {
+    localStorage.setItem('trailmark.adminTheme', lightMode ? 'light' : 'dark')
+  }, [lightMode])
 
   const query = useMemo(() => {
     const params = new URLSearchParams()
@@ -266,13 +271,13 @@ export default function App() {
   ]
 
   if (authState === 'checking') {
-    return <div className="auth-screen"><section className="auth-card"><div className="eyebrow">TRAILMARK ADMIN</div><h1>Checking your session</h1><p>Please wait while Trailmark verifies your administrator session.</p></section></div>
+    return <div className={`auth-screen${lightMode ? ' light-mode' : ''}`}><section className="auth-card"><div className="eyebrow">TRAILMARK ADMIN</div><h1>Checking your session</h1><p>Please wait while Trailmark verifies your administrator session.</p></section></div>
   }
 
   if (authState !== 'authenticated') {
     const isSetup = authState === 'setup'
-    return <div className="auth-screen"><form className="auth-card" onSubmit={connectAdmin}>
-      <div className="brand-mark"><Activity size={19} /></div>
+    return <div className={`auth-screen${lightMode ? ' light-mode' : ''}`}><form className="auth-card" onSubmit={connectAdmin}>
+      <div className="auth-brand"><BrandMark /><span>trailmark<span className="brand-period">.</span></span></div>
       <div className="eyebrow">TRAILMARK ADMIN</div>
       <h1>{isSetup ? 'Set up administrator access' : 'Sign in to Trailmark'}</h1>
       <p>{isSetup
@@ -285,16 +290,16 @@ export default function App() {
     </form></div>
   }
 
-  return <div className="app-shell">
+  return <div className={`app-shell${lightMode ? ' light-mode' : ''}`}>
     <aside className="sidebar">
-      <div className="brand"><span className="brand-mark"><Activity size={19} /></span><span>Trail<span className="brand-light">mark</span></span></div>
+      <div className="brand"><BrandMark /><span>trailmark<span className="brand-period">.</span></span></div>
       <div className="side-label">ADMINISTRATION</div>
       <nav>{nav.map(([id, Icon, label]) => <button key={id} className={`nav-item ${view === id ? 'active' : ''}`} onClick={() => setView(id)}><Icon size={17} /><span>{label}</span>{id === 'history' && <span className="nav-count">{summary.total_visits}</span>}</button>)}</nav>
       <div className="side-bottom"><div className="privacy-card"><ShieldCheck size={18} /><div><strong>Server-side access</strong><p>Device tokens are separate from admin access.</p></div></div><div className="version">NEON POSTGRESQL · ADMIN</div></div>
     </aside>
 
     <main className="main-area">
-      <header className="topbar"><div className="breadcrumb">Admin <span>/</span> <strong>{nav.find(item => item[0] === view)?.[2]}</strong></div><div className="connection"><i className={status === 'ready' ? 'dot online' : 'dot'} />{status === 'ready' ? 'Neon connected' : status === 'loading' ? 'Loading' : 'Backend unavailable'}<span className="auto-refresh-label">Auto refresh: 15s</span><button className="quiet-button" onClick={() => load()} aria-label="Refresh"><RotateCw size={14} /></button><button className="quiet-button" onClick={() => { setCurrentPassword(''); setNewPassword(''); setConfirmNewPassword(''); setError(''); setShowPasswordChange(true) }} title="Change password" aria-label="Change password"><KeyRound size={14} /></button><button className="quiet-button" onClick={logoutAdmin} title="Log out" aria-label="Log out"><LogOut size={14} /></button></div></header>
+      <header className="topbar"><div className="breadcrumb">Admin <span>/</span> <strong>{nav.find(item => item[0] === view)?.[2]}</strong></div><div className="connection"><i className={status === 'ready' ? 'dot online' : 'dot'} />{status === 'ready' ? 'Neon connected' : status === 'loading' ? 'Loading' : 'Backend unavailable'}<span className="auto-refresh-label">Auto refresh: 15s</span><button className="quiet-button theme-toggle" onClick={() => setLightMode(mode => !mode)} aria-pressed={lightMode} aria-label={lightMode ? 'Switch to dark mode' : 'Switch to light mode'} title={lightMode ? 'Switch to dark mode' : 'Switch to light mode'}>{lightMode ? <Moon size={14} /> : <Sun size={14} />}</button><button className="quiet-button" onClick={() => load()} aria-label="Refresh"><RotateCw size={14} /></button><button className="quiet-button" onClick={() => { setCurrentPassword(''); setNewPassword(''); setConfirmNewPassword(''); setError(''); setShowPasswordChange(true) }} title="Change password" aria-label="Change password"><KeyRound size={14} /></button><button className="quiet-button" onClick={logoutAdmin} title="Log out" aria-label="Log out"><LogOut size={14} /></button></div></header>
       <div className="content">
         {error && <div className="notice"><strong>Request issue</strong><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss">×</button></div>}
         <section className="page-heading"><div><div className="eyebrow">EMPLOYEE DEVICE ACTIVITY</div><h1>{nav.find(item => item[0] === view)?.[2]}</h1><p className="subtitle">Review browser activity, search trends, and enrolled devices.</p></div><button className="refresh-button" onClick={() => load()}><RotateCw size={16} /> Refresh</button></section>
@@ -303,7 +308,7 @@ export default function App() {
 
         {view === 'history' && <>
           <section className="stats-grid"><Stat icon={Activity} label="Total visits" value={summary.total_visits} foot="Recorded page and search activity" /><Stat icon={Globe2} label="Unique sites" value={summary.unique_sites} foot="Distinct visited domains" /><Stat icon={Users} label="Enrolled devices" value={devices.filter(d => !d.revoked_at).length} foot="Active collection tokens" /></section>
-          <section className="history-panel"><div className="panel-heading"><div><h2>Recent activity</h2><p>Complete URLs with paths, queries, and fragments when supplied by the browser</p></div><button className="clear-button" onClick={() => setConfirmClear(true)} disabled={!summary.total_visits}><Trash2 size={15} /> Clear all</button></div><div className="table-head activity-head"><span>PAGE / SEARCH</span><span>EMPLOYEE</span><span>DEVICE / BROWSER</span><span>ACTIVITY</span><span>LAST VISITED</span></div>{visits.length ? <div className="visit-list">{visits.map(v => <a className="visit-row activity-row" href={v.url} target="_blank" rel="noreferrer" key={v.id}><ActivityLogo visit={v} /><div className="visit-info"><div className="visit-title">{v.title || hostname(v.url)}</div><div className="visit-url" title={v.url}>{v.url}</div></div><div className="visit-device">{employees.find(e => e.employee_id === v.employee_id)?.display_name || (v.employee_id ? 'Historical employee' : 'Unassigned')}</div><div className="visit-device">{devices.find(d => d.device_id === v.device_id)?.device_name || v.device_hostname || 'Unknown'}<small className="visit-browser">{v.browser || 'Not reported'}</small></div><div><span className={`activity-pill ${v.activity_type}`}>{v.activity_type || 'page'}</span><div className="visit-time">{timeLabel(v.visited_at)}</div></div><ExternalLink className="external" size={14} /></a>)}</div> : <Empty message="No matching activity" detail="Adjust the filters or wait for a tracked browser to send a visit." />}</section>
+          <section className="history-panel"><div className="panel-heading"><div><h2>Recent activity</h2><p>Complete URLs with paths, queries, and fragments when supplied by the browser</p></div><button className="clear-button" onClick={() => setConfirmClear(true)} disabled={!summary.total_visits}><Trash2 size={15} /> Clear all</button></div><div className="table-head activity-head"><span>PAGE / SEARCH</span><span>EMPLOYEE</span><span>DEVICE / BROWSER</span><span>ACTIVITY</span><span>LAST VISITED</span></div>{visits.length ? <div className="visit-list">{visits.map(v => <a className="visit-row activity-row" href={v.url} target="_blank" rel="noreferrer" key={v.id}><ActivityLogo visit={v} /><div className="visit-info"><div className="visit-title">{v.title || hostname(v.url)}</div><div className="visit-url" title={v.url}>{v.url}</div></div><div className="visit-device">{employees.find(e => e.employee_id === v.employee_id)?.display_name || (v.employee_id ? 'Historical employee' : 'Unassigned')}</div><div className="visit-device">{devices.find(d => d.device_id === v.device_id)?.device_name || v.device_hostname || 'Unknown'}<small className="visit-browser">{v.browser || 'Not reported'}</small></div><div className="activity-meta"><span className={`activity-pill ${v.activity_type}`}>{v.activity_type || 'page'}</span><div className="visit-time">{timeLabel(v.visited_at)}</div></div><ExternalLink className="external" size={14} /></a>)}</div> : <Empty message="No matching activity" detail="Adjust the filters or wait for a tracked browser to send a visit." />}</section>
         </>}
 
         {view === 'domains' && <section className="history-panel"><div className="panel-heading"><div><h2>Most visited domains</h2><p>Visits counted by normalized hostname, with employee and device attribution for the selected period</p></div></div><div className="table-head report-head"><span>DOMAIN</span><span>VISITS</span><span>DEVICES</span><span>EMPLOYEES</span><span>LAST VISITED</span></div>{domains.length ? domains.map(row => <div className="report-row" key={row.domain}><strong>{row.domain}</strong><span>{row.visits.toLocaleString()}</span><span>{row.devices}</span><span>{row.employees}</span><span>{timeLabel(row.last_visited)}</span></div>) : <Empty message="No domain activity" detail="Try a wider date range or clear a filter." />}</section>}
@@ -344,6 +349,15 @@ function Stat({ icon: Icon, label, value, foot }) {
 
 function Empty({ message, detail }) {
   return <div className="empty-state"><div className="empty-icon"><BarChart3 size={22} /></div><strong>{message}</strong><p>{detail}</p></div>
+}
+
+function BrandMark() {
+  return <span className="brand-mark" aria-hidden="true">
+    <svg viewBox="0 0 32 32" fill="none">
+      <path d="M16 3.5 26.5 9.6v12.8L16 28.5 5.5 22.4V9.6L16 3.5Z" />
+      <path d="M11 20.7V11.3h4.8a3.1 3.1 0 0 1 0 6.2H11m4.2 0 5 3.2" />
+    </svg>
+  </span>
 }
 
 const searchEngineNames = { google: 'Google', bing: 'Bing', duckduckgo: 'DuckDuckGo', yahoo: 'Yahoo', brave: 'Brave Search', ecosia: 'Ecosia', yandex: 'Yandex' }
