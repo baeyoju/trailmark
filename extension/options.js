@@ -15,8 +15,8 @@ Promise.all([
   const managedCaptureTerms = Object.prototype.hasOwnProperty.call(managed, "captureSearchTerms");
   tokenField.value = managedToken ? "" : (local.deviceToken || "");
   tokenField.placeholder = managedToken ? "Configured by administrator policy" : "Admin/dev fallback only";
-  apiUrlField.value = managedApiUrl ? managed.apiUrl : (local.apiUrl || "http://127.0.0.1:5000");
-  apiUrlField.placeholder = managedApiUrl ? "Configured by administrator policy" : "https://trailmark.example.org:5000";
+  apiUrlField.value = managedApiUrl ? managed.apiUrl : (local.apiUrl || "https://trailmark-49df.onrender.com");
+  apiUrlField.placeholder = managedApiUrl ? "Configured by administrator policy" : "https://trailmark-49df.onrender.com";
   enabledField.checked = managed.collectionEnabled ?? local.collectionEnabled ?? true;
   captureTermsField.checked = managed.captureSearchTerms ?? local.captureSearchTerms ?? false;
   tokenField.disabled = managedToken;
@@ -41,7 +41,7 @@ document.getElementById("save").addEventListener("click", async () => {
   }
   const isLoopback = endpoint.hostname === "127.0.0.1" || endpoint.hostname === "localhost";
   if (!["http:", "https:"].includes(endpoint.protocol) || (endpoint.protocol !== "https:" && !isLoopback) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
-    status.textContent = "Use an HTTPS API URL for LAN servers. HTTP is allowed only for localhost.";
+    status.textContent = "Use your HTTPS API URL for LAN servers. HTTP is allowed only for localhost.";
     status.style.color = "#a33";
     return;
   }

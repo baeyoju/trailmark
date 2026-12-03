@@ -1,4 +1,4 @@
-const DEFAULT_API = "http://127.0.0.1:5000";
+const DEFAULT_API = "https://trailmark-49df.onrender.com";
 const extensionApi = globalThis.browser ?? globalThis.chrome;
 let lastCollectorWarning = "";
 

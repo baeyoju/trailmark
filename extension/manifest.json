@@ -4,7 +4,7 @@
   "version": "2.0.0",
   "description": "Records top-level browser navigation in your Trailmark server.",
   "permissions": ["webNavigation", "tabs", "storage"],
-  "host_permissions": ["http://127.0.0.1:5000/*", "https://*/*"],
+  "host_permissions": ["https://trailmark-49df.onrender.com/*"],
   "storage": { "managed_schema": "managed_schema.json" },
   "background": { "service_worker": "background.js" },
   "options_page": "options.html"
